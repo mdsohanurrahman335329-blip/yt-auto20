@@ -1,0 +1,213 @@
+from __future__ import annotations
+
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional
+
+from src.drive import DriveManager
+
+logger = logging.getLogger(__name__)
+
+
+class ReserveManager:
+    """
+    Maintains a ready-to-deploy reserve buffer of videos (and optional thumbnails)
+    in Google Drive's 'reserve' folder. If live generation hits quota or render
+    failures, promotes a reserve item into 'outputs' so output continuity never breaks.
+    """
+
+    def __init__(self, config: Dict[str, Any], drive: DriveManager) -> None:
+        self.config = config
+        self.drive = drive
+
+        rb_cfg = config.get("reserve_buffer", {})
+        self.enabled: bool = bool(rb_cfg.get("enabled", True))
+        self.target_count: int = max(0, int(rb_cfg.get("target_count", 3)))
+        self.min_count: int = max(0, int(rb_cfg.get("min_count", 1)))
+        self.refill_per_run: int = max(1, int(rb_cfg.get("refill_per_run", 1)))
+        self.fallback_on_quota_error: bool = bool(rb_cfg.get("fallback_on_quota_error", True))
+        self.fallback_on_render_error: bool = bool(rb_cfg.get("fallback_on_render_error", True))
+        self.start_retention_on_deploy: bool = bool(
+            rb_cfg.get("start_retention_on_deploy_to_outputs", True)
+        )
+
+        self.state: Dict[str, Any] = self.drive.read_json_state(
+            "reserve",
+            default={"items": []},
+        )
+        if not isinstance(self.state.get("items"), list):
+            self.state["items"] = []
+
+    def _save_state(self) -> None:
+        self.drive.write_json_state("reserve", self.state)
+
+    def available_items(self) -> List[Dict[str, Any]]:
+        return [
+            it for it in self.state.get("items", []) if it.get("status") == "ready"
+        ]
+
+    def count_ready(self) -> int:
+        return len(self.available_items())
+
+    def add_to_reserve(
+        self,
+        video_local_path: str,
+        thumbnail_local_path: Optional[str] = None,
+        title: str = "Reserve Documentary",
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Upload a pre-rendered reserve video (and optional thumbnail) to Drive 'reserve'."""
+        if not self.enabled:
+            return None
+
+        vid_path = Path(video_local_path)
+        if not vid_path.exists():
+            logger.warning("Cannot add to reserve; video missing: %s", video_local_path)
+            return None
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        item_id = f"res_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+        remote_vid_name = f"{item_id}_{vid_path.name}"
+
+        uploaded_vid = self.drive.upload_file(
+            local_path=str(vid_path),
+            folder_key="reserve",
+            remote_name=remote_vid_name,
+            mime_type="video/mp4",
+            app_properties={"reserved_at": now_iso, "role": "reserve_video"},
+            overwrite=False,
+        )
+
+        uploaded_thumb = None
+        if thumbnail_local_path and Path(thumbnail_local_path).exists():
+            t_path = Path(thumbnail_local_path)
+            remote_thumb_name = f"{item_id}_{t_path.name}"
+            uploaded_thumb = self.drive.upload_file(
+                local_path=str(t_path),
+                folder_key="reserve",
+                remote_name=remote_thumb_name,
+                mime_type="image/png",
+                app_properties={"reserved_at": now_iso, "role": "reserve_thumbnail"},
+                overwrite=False,
+            )
+
+        record: Dict[str, Any] = {
+            "id": item_id,
+            "title": title,
+            "status": "ready",
+            "reserved_at": now_iso,
+            "deployed_at": None,
+            "video_file_id": (uploaded_vid or {}).get("id"),
+            "video_name": remote_vid_name,
+            "thumbnail_file_id": (uploaded_thumb or {}).get("id"),
+            "thumbnail_name": remote_thumb_name if uploaded_thumb else None,
+            "metadata": metadata or {},
+        }
+        self.state["items"].append(record)
+        self._save_state()
+        logger.info("Added reserve item '%s' (%s)", item_id, title)
+        return record
+
+    def deploy_from_reserve(self, work_dir: str) -> Optional[Dict[str, Any]]:
+        """
+        Promote the oldest ready reserve item into 'outputs' folder.
+        The 3-day retention timer starts upon deployment to 'outputs'.
+        """
+        if not self.enabled:
+            return None
+
+        ready_list = self.available_items()
+        if not ready_list:
+            logger.warning("Reserve buffer is empty; cannot deploy fallback item.")
+            return None
+
+        item = ready_list[0]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        tmp_path = Path(work_dir) / "reserve_deploy"
+        tmp_path.mkdir(parents=True, exist_ok=True)
+
+        deployed_files: List[str] = []
+
+        # Download video from reserve and upload to outputs with deployed_at timestamp
+        if item.get("video_file_id") and item.get("video_name"):
+            local_vid = tmp_path / item["video_name"]
+            downloaded = self.drive.download_file(item["video_file_id"], str(local_vid))
+            if downloaded and Path(downloaded).exists():
+                out_vid_name = f"deployed_{item['video_name']}"
+                up_out = self.drive.upload_file(
+                    local_path=downloaded,
+                    folder_key="outputs",
+                    remote_name=out_vid_name,
+                    mime_type="video/mp4",
+                    app_properties={
+                        "deployed_at": now_iso,
+                        "from_reserve": "true",
+                        "reserve_id": item["id"],
+                    },
+                    overwrite=False,
+                )
+                if up_out:
+                    deployed_files.append(out_vid_name)
+
+        # Download & deploy thumbnail if present
+        if item.get("thumbnail_file_id") and item.get("thumbnail_name"):
+            local_thumb = tmp_path / item["thumbnail_name"]
+            downloaded_t = self.drive.download_file(item["thumbnail_file_id"], str(local_thumb))
+            if downloaded_t and Path(downloaded_t).exists():
+                out_thumb_name = f"deployed_{item['thumbnail_name']}"
+                up_thumb = self.drive.upload_file(
+                    local_path=downloaded_t,
+                    folder_key="outputs",
+                    remote_name=out_thumb_name,
+                    mime_type="image/png",
+                    app_properties={
+                        "deployed_at": now_iso,
+                        "from_reserve": "true",
+                        "reserve_id": item["id"],
+                    },
+                    overwrite=False,
+                )
+                if up_thumb:
+                    deployed_files.append(out_thumb_name)
+
+        item["status"] = "deployed"
+        item["deployed_at"] = now_iso
+        item["deployed_files"] = deployed_files
+        self._save_state()
+
+        logger.info("Deployed reserve item '%s' to outputs at %s", item["id"], now_iso)
+        return item
+
+    def refill_if_needed(
+        self,
+        generator_fn: Callable[[], Optional[Dict[str, Any]]],
+    ) -> int:
+        """
+        Refill reserve buffer up to target_count (e.g. 3), generating at most
+        refill_per_run items per execution so each run stays fast and safe.
+        """
+        if not self.enabled or self.target_count <= 0:
+            return 0
+
+        current = self.count_ready()
+        if current >= self.target_count:
+            return 0
+
+        needed = min(self.refill_per_run, self.target_count - current)
+        added = 0
+
+        for _ in range(needed):
+            built = generator_fn()
+            if not built or not built.get("video_path"):
+                break
+            rec = self.add_to_reserve(
+                video_local_path=built["video_path"],
+                thumbnail_local_path=built.get("thumbnail_path"),
+                title=built.get("title", "Reserve Episode"),
+                metadata=built.get("metadata"),
+            )
+            if rec:
+                added += 1
+
+        return added
