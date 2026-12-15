@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import json
 import logging
 import os
@@ -7,14 +8,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from google.auth.transport.requests import Request
 from google.oauth2 import service_account
+from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaFileUpload, MediaIoBaseDownload
-import io
 
 logger = logging.getLogger(__name__)
 
-DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive"]
+DRIVE_SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 
 
 class DriveManager:
@@ -60,17 +62,41 @@ class DriveManager:
         self.folder_ids: Dict[str, str] = {}
         self.service = self._build_service()
 
+    def _load_oauth_credentials(self, raw_or_path: str) -> Optional[Credentials]:
+        """Load OAuth 2.0 user credentials from JSON string or file path and refresh if needed."""
+        info: Optional[Dict[str, Any]] = None
+        if raw_or_path.startswith("{"):
+            info = json.loads(raw_or_path)
+        elif Path(raw_or_path).exists():
+            info = json.loads(Path(raw_or_path).read_text(encoding="utf-8"))
+
+        if not info:
+            return None
+
+        scopes = info.get("scopes") or DRIVE_SCOPES
+        creds = Credentials.from_authorized_user_info(info, scopes=scopes)
+
+        if creds and creds.expired and creds.refresh_token:
+            creds.refresh(Request())
+            logger.info("Refreshed Google OAuth 2.0 access token.")
+
+        return creds
+
     def _build_service(self):
         """
-        Authenticate using GOOGLE_SERVICE_ACCOUNT_JSON (raw JSON string or file path)
-        or GOOGLE_APPLICATION_CREDENTIALS. Returns None if not configured yet.
+        Authenticate using GOOGLE_OAUTH_TOKEN_JSON (preferred, raw JSON string or file path),
+        falling back to GOOGLE_SERVICE_ACCOUNT_JSON or GOOGLE_APPLICATION_CREDENTIALS.
+        Returns None if not configured yet.
         """
+        oauth_raw = os.getenv("GOOGLE_OAUTH_TOKEN_JSON", "").strip()
         sa_raw = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
         sa_path = os.getenv("GOOGLE_APPLICATION_CREDENTIALS", "").strip()
 
         creds = None
         try:
-            if sa_raw:
+            if oauth_raw:
+                creds = self._load_oauth_credentials(oauth_raw)
+            elif sa_raw:
                 if sa_raw.startswith("{"):
                     info = json.loads(sa_raw)
                     creds = service_account.Credentials.from_service_account_info(
