@@ -1,0 +1,118 @@
+project:
+  name: "yt_auto20_teacher_docu"
+  timezone: "Asia/Dhaka"
+  work_dir: "/tmp/docu_work"
+  keep_temp_files: false
+
+google_drive:
+  root_folder_id: ""
+  folders:
+    state: "state"
+    inputs: "inputs"
+    assets: "assets"
+    outputs: "outputs"
+    reserve: "reserve"
+    logs: "logs"
+  state_files:
+    history: "history.json"
+    reserve: "reserve_state.json"
+    media_tracker: "media_tracker.json"
+
+retention:
+  enabled: true
+  retention_days: 3
+  target_types:
+    - "video"
+    - "thumbnail"
+  dry_run: false
+
+reserve_buffer:
+  enabled: true
+  target_count: 3
+  min_count: 1
+  refill_per_run: 1
+  fallback_on_quota_error: true
+  fallback_on_render_error: true
+  start_retention_on_deploy_to_outputs: true
+
+hook_rules:
+  enabled: true
+  duration_seconds: 5.0
+  zero_intro: true
+  max_visual_interval_seconds: 1.5
+  max_on_screen_words: 5
+  allowed_hook_types:
+    - "math_shock"
+    - "board_mystery"
+    - "live_map_zoom"
+    - "result_first"
+
+visual_style:
+  philosophy: "show_dont_tell"
+  teacher_board:
+    enabled: true
+    style: "hand_sketch_and_arrows"
+    background_color: "#111827"
+    ink_color: "#F9FAFB"
+    accent_color: "#F59E0B"
+    highlight_color: "#10B981"
+  math_design:
+    enabled: true
+    animate_counters: true
+    animate_charts: true
+    show_ratios_and_scales: true
+  scene_types:
+    - "board_sketch"
+    - "math_visual"
+    - "live_route_map"
+    - "parallax_25d"
+    - "render_3d"
+
+render:
+  two_stage_pipeline: true
+  output_width: 1920
+  output_height: 1080
+  fps: 30
+  video_codec: "libx264"
+  audio_codec: "aac"
+  crf: 21
+  preset: "medium"
+  max_scene_duration_seconds: 15
+  retries_per_step: 2
+  retry_backoff_seconds: 3
+
+footage:
+  min_width: 1280
+  min_height: 720
+  per_source_limit: 5
+  timeout_seconds: 20
+  prefer_landscape: true
+  search_all_sources_first_match: true
+  sources:
+    - "pexels"
+    - "pixabay"
+    - "nasa"
+    - "wikimedia"
+    - "internet_archive"
+
+llm_providers:
+  failover_order:
+    - "gemini"
+    - "groq"
+    - "openrouter"
+  providers:
+    gemini:
+      enabled: true
+      env_var: "GEMINI_API_KEYS"
+      cooldown_seconds: 120
+      max_retries_per_key: 1
+    groq:
+      enabled: true
+      env_var: "GROQ_API_KEYS"
+      cooldown_seconds: 120
+      max_retries_per_key: 1
+    openrouter:
+      enabled: true
+      env_var: "OPENROUTER_API_KEYS"
+      cooldown_seconds: 120
+      max_retries_per_key: 1
