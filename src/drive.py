@@ -330,4 +330,24 @@ class DriveManager:
                 except Exception:
                     ref_dt = None
 
-            if ref
+            if ref_dt is None:
+                raw_ts = f.get("createdTime") or f.get("modifiedTime")
+                if raw_ts:
+                    try:
+                        ref_dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                    except Exception:
+                        ref_dt = None
+
+            if ref_dt and ref_dt.tzinfo is None:
+                ref_dt = ref_dt.replace(tzinfo=timezone.utc)
+
+            if ref_dt and ref_dt <= cutoff:
+                if self.retention_dry_run:
+                    logger.info("[DRY-RUN] Would delete expired output: %s", f["name"])
+                    deleted_names.append(f["name"])
+                else:
+                    self.service.files().delete(fileId=f["id"]).execute()
+                    logger.info("Deleted expired output (> %d days): %s", self.retention_days, f["name"])
+                    deleted_names.append(f["name"])
+
+        return deleted_names
