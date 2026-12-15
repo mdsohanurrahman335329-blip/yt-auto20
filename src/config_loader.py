@@ -71,7 +71,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "enabled": True,
             "animate_counters": True,
             "animate_charts": True,
-            "show_ratios_and_scales": true,
+            "show_ratios_and_scales": True,
         },
         "scene_types": [
             "board_sketch",
