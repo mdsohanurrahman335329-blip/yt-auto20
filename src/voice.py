@@ -184,9 +184,10 @@ class VoiceEngine:
 
     def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
         cfg = config or {}
-        render_cfg = cfg.get("render", {}) or {}
-        voice_cfg = cfg.get("voice", {}) or {}
-        docu_cfg = cfg.get("documentary", {}) or {}
+        render_cfg = cfg.get("render") if isinstance(cfg.get("render"), dict) else {}
+        voice_cfg = cfg.get("voice") if isinstance(cfg.get("voice"), dict) else {}
+        docu_cfg = cfg.get("documentary") if isinstance(cfg.get("documentary"), dict) else {}
+        proj_cfg = cfg.get("project") if isinstance(cfg.get("project"), dict) else {}
 
         self.enabled: bool = bool(voice_cfg.get("enabled", render_cfg.get("enable_tts", True)))
         self.enable_soundscape: bool = bool(voice_cfg.get("enable_soundscape", True))
@@ -212,7 +213,7 @@ class VoiceEngine:
         self.voice_candidates: List[str] = ordered
         self._voice_cursor: int = 0
 
-        work_dir = Path((cfg.get("project", {}) or {}).get("work_dir", "/tmp/docu_work"))
+        work_dir = Path(str(proj_cfg.get("work_dir") or "/tmp/docu_work"))
         self.audio_dir = work_dir / "build" / "audio"
         self.cache_dir = work_dir / "voice_cache"
         self.audio_dir.mkdir(parents=True, exist_ok=True)
@@ -232,7 +233,8 @@ class VoiceEngine:
     def _load_cache_index(self) -> Dict[str, Any]:
         if self.index_path.exists():
             try:
-                return json.loads(self.index_path.read_text(encoding="utf-8"))
+                data = json.loads(self.index_path.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
             except Exception:
                 return {}
         return {}
@@ -349,6 +351,7 @@ class VoiceEngine:
                     stderr=subprocess.PIPE,
                     text=True,
                     check=False,
+                    timeout=15,
                 )
                 if proc.returncode == 0 and proc.stdout:
                     data = json.loads(proc.stdout)
@@ -394,6 +397,7 @@ class VoiceEngine:
                 stderr=subprocess.PIPE,
                 text=True,
                 check=False,
+                timeout=30,
             )
             return proc.returncode == 0 and dst_wav.exists() and dst_wav.stat().st_size > 256
         except Exception:
@@ -405,7 +409,7 @@ class VoiceEngine:
         if not ffmpeg or not voice_wav.exists() or voice_wav.stat().st_size < 256:
             return False
 
-        dur = max(4.0, self.measure_audio_duration(voice_wav) or 8.0)
+        dur = max(4.0, min(180.0, self.measure_audio_duration(voice_wav) or 8.0))
         f1 = float(prof.get("f1") or 110.0)
         f2 = float(prof.get("f2") or 164.81)
         pulse_hz = float(prof.get("pulse_hz") or 0.18)
@@ -455,6 +459,7 @@ class VoiceEngine:
                 stderr=subprocess.PIPE,
                 text=True,
                 check=False,
+                timeout=60,
             )
             if proc.returncode == 0 and out_wav.exists() and out_wav.stat().st_size > 256:
                 self.stats["soundscape_mixed"] += 1
@@ -474,7 +479,7 @@ class VoiceEngine:
                 pitch=self.pitch,
                 volume=self.volume,
             )
-            await communicate.save(str(out_mp3))
+            await asyncio.wait_for(communicate.save(str(out_mp3)), timeout=25.0)
             return out_mp3.exists() and out_mp3.stat().st_size > 256
         except Exception:
             return False
@@ -554,6 +559,20 @@ class VoiceEngine:
             pass
         return None
 
+    def _resolve_cached_file(self, cached_meta: Dict[str, Any]) -> Optional[Path]:
+        raw_p = str(cached_meta.get("audio_path") or "").strip()
+        if raw_p:
+            p = Path(raw_p)
+            if p.exists() and p.stat().st_size > 256:
+                return p
+            alt = self.audio_dir / p.name
+            if alt.exists() and alt.stat().st_size > 256:
+                return alt
+            alt_cache = self.cache_dir / p.name
+            if alt_cache.exists() and alt_cache.stat().st_size > 256:
+                return alt_cache
+        return None
+
     def synthesize(
         self,
         text: str,
@@ -586,7 +605,6 @@ class VoiceEngine:
                 sound_profile=profile_name,
             )
 
-        # Support callers passing a file path in `stem_name` (e.g., ".../scene_001.mp3")
         raw_stem_path = Path(stem_name)
         explicit_out_path: Optional[Path] = None
         if "/" in stem_name or "\\" in stem_name or raw_stem_path.suffix.lower() in (".wav", ".mp3", ".m4a", ".aac"):
@@ -602,9 +620,9 @@ class VoiceEngine:
         ).hexdigest()[:16]
 
         cached_meta = self.cache_index.get(cache_key)
-        if cached_meta:
-            c_path = Path(cached_meta.get("audio_path", ""))
-            if c_path.exists() and c_path.stat().st_size > 256:
+        if isinstance(cached_meta, dict):
+            c_path = self._resolve_cached_file(cached_meta)
+            if c_path is not None:
                 dur = self.measure_audio_duration(c_path) or float(cached_meta.get("duration_seconds") or fallback_dur)
                 if min_duration is not None and min_duration > dur:
                     dur = round(float(min_duration), 2)
