@@ -10,7 +10,7 @@ from typing import Any, Dict, List, Optional
 from src.config_loader import load_config
 from src.drive import DriveManager
 from src.footage import FootageFetcher
-from src.key_manager import KeyManager
+from src.key_system import KeySystem
 from src.llm_client import LLMClient
 from src.renderer import DocumentaryRenderer
 from src.reserve_manager import ReserveManager
@@ -71,6 +71,44 @@ def _record_history(
     drive.write_json_state("history", history)
 
 
+def _sync_key_reports_to_drive(
+    key_system: KeySystem,
+    drive: DriveManager,
+    config: Dict[str, Any],
+) -> None:
+    """
+    Upload/update masked key health & active model reports into Google Drive's
+    `key_reports` folder without crashing the pipeline if Drive attributes differ.
+    """
+    try:
+        key_system.write_local_reports()
+    except Exception as exc:
+        logger.warning("Could not write local key reports: %s", exc)
+
+    drive_service = (
+        getattr(drive, "service", None)
+        or getattr(drive, "drive_service", None)
+        or getattr(drive, "_service", None)
+    )
+    root_folder_id = (
+        getattr(drive, "root_folder_id", None)
+        or getattr(drive, "folder_id", None)
+        or (config.get("drive") or {}).get("root_folder_id")
+        or (config.get("google_drive") or {}).get("root_folder_id")
+    )
+
+    if drive_service and root_folder_id:
+        synced_id = key_system.sync_to_drive(
+            drive_service=drive_service,
+            root_folder_id=str(root_folder_id),
+            report_folder_name="key_reports",
+        )
+        if synced_id:
+            logger.info("Synced API key health report to Google Drive folder 'key_reports'.")
+    else:
+        logger.info("Local key health report saved at: %s", key_system.local_report_dir)
+
+
 def _cleanup_temp(config: Dict[str, Any]) -> None:
     keep_temp = bool(config.get("project", {}).get("keep_temp_files", False))
     if keep_temp:
@@ -91,6 +129,7 @@ def _cleanup_temp(config: Dict[str, Any]) -> None:
 
 def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") -> Dict[str, Any]:
     config = load_config(config_path)
+    work_dir = str(config.get("project", {}).get("work_dir", "/tmp/docu_work"))
     drive = DriveManager(config)
     drive.ensure_workspace()
 
@@ -99,8 +138,8 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
     if deleted_files:
         logger.info("Cleaned up %d expired output files: %s", len(deleted_files), deleted_files)
 
-    key_manager = KeyManager(config)
-    llm = LLMClient(config, key_manager=key_manager)
+    key_system = KeySystem(config, work_dir=work_dir, custom_logger=logger)
+    llm = LLMClient(config, key_manager=key_system)
     footage = FootageFetcher(config)
     renderer = DocumentaryRenderer(config, footage=footage)
     reserve = ReserveManager(config, drive=drive)
@@ -110,7 +149,7 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
     stem = f"docu_{stamp}"
 
     logger.info("Starting production run for topic: '%s'", chosen_topic)
-    logger.info("API Key summary: %s", key_manager.summary())
+    logger.info("API Key summary: %s", key_system.summary())
 
     def _build_single_episode(ep_topic: str, ep_stem: str) -> Optional[Dict[str, str]]:
         plan = llm.generate_documentary_plan(ep_topic)
@@ -164,12 +203,11 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
         result_summary["output_video"] = out_vid_name
         result_summary["output_thumbnail"] = out_thumb_name
     else:
-        # Fallback to reserve buffer if live generation or render failed
         if reserve.enabled and (
             (live_failed and (reserve.fallback_on_quota_error or reserve.fallback_on_render_error))
             or live_built is None
         ):
-            deployed = reserve.deploy_from_reserve(config["project"]["work_dir"])
+            deployed = reserve.deploy_from_reserve(work_dir)
             if deployed:
                 result_summary["deployed_from_reserve"] = True
                 result_summary["reserve_item_id"] = deployed.get("id")
@@ -187,7 +225,6 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
                     details={"reason": "live_failed_and_reserve_empty"},
                 )
 
-    # Top up reserve buffer gradually if below target_count
     def _reserve_generator() -> Optional[Dict[str, Any]]:
         res_stem = f"reserve_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
         res_topic = _select_topic(config, drive, None)
@@ -198,6 +235,9 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
         result_summary["reserve_refilled_count"] = refilled
     except Exception as exc:
         logger.warning("Reserve refill skipped due to error: %s", exc)
+
+    # Sync key health & model report to Google Drive before temp cleanup
+    _sync_key_reports_to_drive(key_system=key_system, drive=drive, config=config)
 
     _cleanup_temp(config)
     logger.info("Run finished: %s", result_summary)
