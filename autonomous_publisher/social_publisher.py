@@ -1,30 +1,37 @@
-"""Cross-platform publisher for YouTube and Facebook Page with offline/dry-run queue fallback."""
+"""Cross-platform publisher for YouTube and Facebook Page with dedicated SEO & thumbnails."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 try:
     import requests
 except Exception:
     requests = None  # type: ignore
 
+from autonomous_publisher.fb_seo import generate_facebook_metadata
+from autonomous_publisher.thumbnail import ThumbnailEngine
+from autonomous_publisher.yt_seo import generate_youtube_metadata
+
 logger = logging.getLogger("yt_auto20.social_publisher")
 
 
 class SocialPublisher:
-    """Publishes or queues Long & Short videos + metadata + thumbnails for YouTube and Facebook Page."""
+    """Publishes or queues Long & Short videos + platform SEO + thumbnails for YouTube and Facebook Page."""
 
-    def __init__(self, config: Dict[str, Any], queue_dir: Path) -> None:
+    def __init__(self, config: Dict[str, Any], queue_dir: Path, llm_client: Any = None) -> None:
         self.config = config or {}
         self.queue_dir = Path(queue_dir)
         self.queue_dir.mkdir(parents=True, exist_ok=True)
         self.outbox_log = self.queue_dir / "publish_outbox.jsonl"
+        self.published_index_file = self.queue_dir / "published_index.json"
+        self.llm_client = llm_client
 
         pub_cfg = self.config.get("publishing") if isinstance(self.config.get("publishing"), dict) else {}
         self.yt_enabled = bool(pub_cfg.get("youtube_enabled", True))
@@ -32,15 +39,89 @@ class SocialPublisher:
         self.fb_page_id = str(pub_cfg.get("facebook_page_id") or os.environ.get("FB_PAGE_ID") or "").strip()
         self.fb_token = str(pub_cfg.get("facebook_page_token") or os.environ.get("FB_PAGE_ACCESS_TOKEN") or "").strip()
 
+        self.thumbnail_engine = ThumbnailEngine(config=self.config)
+        self._published_index: Dict[str, Any] = self._load_published_index()
+
+    def _load_published_index(self) -> Dict[str, Any]:
+        if self.published_index_file.exists():
+            try:
+                data = json.loads(self.published_index_file.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_published_index(self) -> None:
+        try:
+            self.published_index_file.write_text(
+                json.dumps(self._published_index, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("Failed to save published index: %s", exc)
+
+    def _dedup_key(self, platform: str, video_path: str, title: str) -> str:
+        raw = f"{platform}|{os.path.abspath(video_path) if video_path else ''}|{title.strip().lower()}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
     def _append_outbox(self, record: Dict[str, Any]) -> None:
         with open(self.outbox_log, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    def _publish_facebook_video(self, video_path: str, title: str, description: str, is_short: bool) -> Dict[str, Any]:
+    def _resolve_platform_thumbnail(
+        self,
+        platform: str,
+        topic: str,
+        plan: Optional[Dict[str, Any]],
+        existing_thumb: str,
+        is_short: bool,
+        hook_style: str,
+    ) -> str:
+        target = self.thumbnail_engine.out_dir / f"thumb_{platform}_{hashlib.md5(f'{topic}_{is_short}'.encode()).hexdigest()[:10]}.png"
+        if existing_thumb and os.path.exists(existing_thumb) and os.path.getsize(existing_thumb) > 4096:
+            return existing_thumb
+
+        built: Optional[str] = None
+        if platform == "facebook":
+            built = self.thumbnail_engine.build_for_facebook(
+                topic=topic,
+                out_path=str(target),
+                plan=plan,
+                is_reel=is_short,
+                hook_style=hook_style,
+            )
+        else:
+            built = self.thumbnail_engine.build_for_youtube(
+                topic=topic,
+                out_path=str(target),
+                plan=plan,
+                is_short=is_short,
+                hook_style=hook_style,
+            )
+        return built or existing_thumb or ""
+
+    def _publish_facebook_video(
+        self,
+        video_path: str,
+        title: str,
+        description: str,
+        is_short: bool,
+    ) -> Dict[str, Any]:
         if not self.fb_enabled:
             return {"platform": "facebook", "status": "disabled"}
+
+        dkey = self._dedup_key("facebook", video_path, title)
+        if dkey in self._published_index:
+            return {"platform": "facebook", "status": "skipped_duplicate", "prev": self._published_index[dkey]}
+
         if not self.fb_page_id or not self.fb_token or requests is None or not os.path.exists(video_path):
-            return {"platform": "facebook", "status": "queued_ready", "reason": "missing_token_or_dry_run"}
+            return {
+                "platform": "facebook",
+                "status": "queued_ready",
+                "reason": "missing_token_or_dry_run",
+                "title": title,
+            }
 
         endpoint = (
             f"https://graph.facebook.com/v21.0/{self.fb_page_id}/video_reels"
@@ -60,14 +141,51 @@ class SocialPublisher:
                     timeout=180,
                 )
             if resp.status_code in (200, 201):
-                return {"platform": "facebook", "status": "published", "response": resp.json()}
-            return {"platform": "facebook", "status": "queued_retry", "http_status": resp.status_code}
+                body = resp.json()
+                self._published_index[dkey] = {
+                    "published_at": datetime.now(timezone.utc).isoformat(),
+                    "title": title,
+                    "response": body,
+                }
+                self._save_published_index()
+                return {"platform": "facebook", "status": "published", "title": title, "response": body}
+            return {"platform": "facebook", "status": "queued_retry", "http_status": resp.status_code, "title": title}
         except Exception as exc:
-            return {"platform": "facebook", "status": "queued_retry", "error": str(exc)}
+            return {"platform": "facebook", "status": "queued_retry", "error": str(exc), "title": title}
 
-    def _publish_youtube_video(self, video_path: str, title: str, description: str, tags: list, thumb_path: str) -> Dict[str, Any]:
+    def _upload_youtube_thumbnail(self, access_token: str, video_id: str, thumb_path: str) -> bool:
+        if not (access_token and video_id and thumb_path and os.path.exists(thumb_path) and requests is not None):
+            return False
+        try:
+            with open(thumb_path, "rb") as tf:
+                resp = requests.post(
+                    f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={video_id}",
+                    headers={
+                        "Authorization": f"Bearer {access_token}",
+                        "Content-Type": "image/png",
+                    },
+                    data=tf.read(),
+                    timeout=60,
+                )
+            return resp.status_code in (200, 201)
+        except Exception:
+            return False
+
+    def _publish_youtube_video(
+        self,
+        video_path: str,
+        title: str,
+        description: str,
+        tags: List[str],
+        thumb_path: str,
+    ) -> Dict[str, Any]:
         if not self.yt_enabled:
             return {"platform": "youtube", "status": "disabled"}
+
+        dkey = self._dedup_key("youtube", video_path, title)
+        if dkey in self._published_index:
+            return {"platform": "youtube", "status": "skipped_duplicate", "prev": self._published_index[dkey]}
+
         client_id = os.environ.get("YOUTUBE_CLIENT_ID", "").strip()
         client_secret = os.environ.get("YOUTUBE_CLIENT_SECRET", "").strip()
         refresh_token = os.environ.get("YOUTUBE_REFRESH_TOKEN", "").strip()
@@ -93,7 +211,7 @@ class SocialPublisher:
                 timeout=30,
             )
             if tok_resp.status_code != 200:
-                return {"platform": "youtube", "status": "queued_retry", "reason": "token_refresh_failed"}
+                return {"platform": "youtube", "status": "queued_retry", "reason": "token_refresh_failed", "title": title}
             access_token = tok_resp.json().get("access_token", "")
             meta_payload = {
                 "snippet": {
@@ -104,41 +222,109 @@ class SocialPublisher:
                 },
                 "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
             }
-            up_resp = requests.post(
-                "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status",
-                headers={"Authorization": f"Bearer {access_token}"},
-                files={
-                    "metadata": ("metadata.json", json.dumps(meta_payload), "application/json"),
-                    "video": (os.path.basename(video_path), open(video_path, "rb"), "video/mp4"),
-                },
-                timeout=300,
-            )
+            with open(video_path, "rb") as vf:
+                up_resp = requests.post(
+                    "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    files={
+                        "metadata": ("metadata.json", json.dumps(meta_payload), "application/json"),
+                        "video": (os.path.basename(video_path), vf, "video/mp4"),
+                    },
+                    timeout=300,
+                )
             if up_resp.status_code in (200, 201):
                 yt_id = up_resp.json().get("id")
-                return {"platform": "youtube", "status": "published", "video_id": yt_id}
-            return {"platform": "youtube", "status": "queued_retry", "http_status": up_resp.status_code}
+                thumb_uploaded = self._upload_youtube_thumbnail(access_token, str(yt_id or ""), thumb_path)
+                self._published_index[dkey] = {
+                    "published_at": datetime.now(timezone.utc).isoformat(),
+                    "title": title,
+                    "video_id": yt_id,
+                }
+                self._save_published_index()
+                return {
+                    "platform": "youtube",
+                    "status": "published",
+                    "title": title,
+                    "video_id": yt_id,
+                    "thumbnail_uploaded": thumb_uploaded,
+                }
+            return {"platform": "youtube", "status": "queued_retry", "http_status": up_resp.status_code, "title": title}
         except Exception as exc:
-            return {"platform": "youtube", "status": "queued_retry", "error": str(exc)}
+            return {"platform": "youtube", "status": "queued_retry", "error": str(exc), "title": title}
 
     def publish_asset(self, item: Dict[str, Any]) -> Dict[str, Any]:
-        meta = item.get("metadata") or {}
-        title = str(meta.get("title") or "Documentary Episode")
-        desc = str(meta.get("description") or "")
-        tags = list(meta.get("tags") or [])
-        v_path = str(item.get("video_path") or "")
-        t_path = str(item.get("thumbnail_path") or "")
+        topic = str(item.get("topic") or (item.get("metadata") or {}).get("title") or "Documentary Episode")
+        plan = item.get("plan") if isinstance(item.get("plan"), dict) else None
+        hook_style = str(item.get("hook_style") or "high_tension")
         is_short = str(item.get("format") or "long") == "short"
 
-        yt_res = self._publish_youtube_video(v_path, title, desc, tags, t_path)
-        fb_res = self._publish_facebook_video(v_path, title, desc, is_short=is_short)
+        provided_meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        yt_meta = item.get("yt_metadata") if isinstance(item.get("yt_metadata"), dict) else None
+        fb_meta = item.get("fb_metadata") if isinstance(item.get("fb_metadata"), dict) else None
+
+        if yt_meta is None:
+            yt_meta = generate_youtube_metadata(
+                topic=topic,
+                plan=plan,
+                llm_client=self.llm_client,
+                is_short=is_short,
+                hook_style=hook_style,
+            )
+            if provided_meta.get("title") and not item.get("topic"):
+                yt_meta["title"] = str(provided_meta["title"])[:98]
+
+        if fb_meta is None:
+            fb_meta = generate_facebook_metadata(
+                topic=topic,
+                plan=plan,
+                llm_client=self.llm_client,
+                is_reel=is_short,
+                hook_style=hook_style,
+            )
+
+        v_path = str(item.get("video_path") or "")
+        raw_thumb = str(item.get("thumbnail_path") or "")
+        yt_thumb = self._resolve_platform_thumbnail(
+            platform="youtube",
+            topic=topic,
+            plan=plan,
+            existing_thumb=raw_thumb,
+            is_short=is_short,
+            hook_style=hook_style,
+        )
+        fb_thumb = self._resolve_platform_thumbnail(
+            platform="facebook",
+            topic=topic,
+            plan=plan,
+            existing_thumb="",
+            is_short=is_short,
+            hook_style=hook_style,
+        )
+
+        yt_res = self._publish_youtube_video(
+            video_path=v_path,
+            title=str(yt_meta.get("title") or topic),
+            description=str(yt_meta.get("description") or ""),
+            tags=list(yt_meta.get("tags") or []),
+            thumb_path=yt_thumb,
+        )
+        fb_res = self._publish_facebook_video(
+            video_path=v_path,
+            title=str(fb_meta.get("title") or topic),
+            description=str(fb_meta.get("description") or ""),
+            is_short=is_short,
+        )
 
         entry = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "format": item.get("format"),
             "slot": item.get("slot"),
-            "title": title,
+            "topic": topic,
             "video_path": v_path,
-            "thumbnail_path": t_path,
+            "youtube_thumbnail": yt_thumb,
+            "facebook_thumbnail": fb_thumb,
+            "youtube_seo": yt_meta,
+            "facebook_seo": fb_meta,
             "youtube": yt_res,
             "facebook": fb_res,
         }
