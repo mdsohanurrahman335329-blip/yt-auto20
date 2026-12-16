@@ -39,6 +39,13 @@ _FILLER_SENTENCES: List[str] = [
 ]
 
 
+def _is_broken_pipe_or_net_err(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionError, TimeoutError)):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("broken pipe", "errno 32", "connection reset", "connection aborted", "timed out", "timeout"))
+
+
 def _extract_json_block(text: str) -> Optional[Any]:
     raw = (text or "").strip()
     if not raw:
@@ -285,6 +292,29 @@ class LLMClient:
                 except Exception:
                     pass
 
+    def _post_with_pipe_retry(
+        self,
+        url: str,
+        payload: Dict[str, Any],
+        headers: Optional[Dict[str, str]] = None,
+        timeout: int = 45,
+    ) -> Any:
+        if requests is None:
+            raise RuntimeError("requests package not installed")
+        last_exc: Optional[BaseException] = None
+        for attempt in range(2):
+            try:
+                return requests.post(url, headers=headers, json=payload, timeout=timeout)
+            except BaseException as exc:
+                last_exc = exc
+                if _is_broken_pipe_or_net_err(exc) and attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise RuntimeError("Request failed unexpectedly")
+
     def _call_gemini(
         self,
         api_key: str,
@@ -302,7 +332,11 @@ class LLMClient:
                 "contents": [{"parts": [{"text": f"{system_prompt}\n\n{user_prompt}"}]}],
                 "generationConfig": {"temperature": 0.65, "maxOutputTokens": 8192},
             }
-            resp = requests.post(url, json=payload, timeout=45)
+            try:
+                resp = self._post_with_pipe_retry(url, payload=payload, timeout=45)
+            except BaseException as exc:
+                last_err = f"Gemini {model} network error: {exc}"
+                continue
             if resp.status_code == 200:
                 data = resp.json()
                 candidates = data.get("candidates") or []
@@ -342,7 +376,11 @@ class LLMClient:
                     {"role": "user", "content": user_prompt},
                 ],
             }
-            resp = requests.post(endpoint, headers=headers, json=payload, timeout=45)
+            try:
+                resp = self._post_with_pipe_retry(endpoint, payload=payload, headers=headers, timeout=45)
+            except BaseException as exc:
+                last_err = f"Model {model} network error: {exc}"
+                continue
             if resp.status_code == 200:
                 data = resp.json()
                 choices = data.get("choices") or []
@@ -406,7 +444,7 @@ class LLMClient:
 
                     self._report_key_outcome(provider, key, ok=True, status_code=code)
                     return out
-                except Exception as exc:
+                except BaseException as exc:
                     msg = str(exc)
                     errors.append(f"{provider}: {msg}")
                     is_quota = "429" in msg or "quota" in msg.lower()
@@ -585,7 +623,7 @@ class LLMClient:
             raw_text = self.generate_text(system_prompt=system_prompt, user_prompt=user_prompt)
             parsed = _extract_json_block(raw_text)
             return self._normalize_plan(parsed, topic=topic, target_sec=target_sec, scene_count=scene_count)
-        except Exception as exc:
+        except BaseException as exc:
             logger.warning("Falling back to structured documentary planner for '%s': %s", topic, exc)
             return _build_structured_fallback_plan(
                 topic=topic,
