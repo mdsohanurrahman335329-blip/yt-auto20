@@ -39,7 +39,7 @@ class LLMClient:
         self,
         config: Dict[str, Any],
         key_manager: Optional[KeyManager] = None,
-        max_attempts_per_call: int = 6,
+        max_attempts_per_call: int = 8,
     ) -> None:
         self.config = config
         self.key_manager = key_manager or KeyManager(config)
@@ -53,18 +53,15 @@ class LLMClient:
             return override_model
         prov = provider.lower().strip()
 
-        # 1. Check live discovered models from KeySystem first
         discovered_map = getattr(self.key_manager, "models_by_provider", None) or {}
         discovered_list = discovered_map.get(prov) or []
         if discovered_list:
             return str(discovered_list[0])
 
-        # 2. Check config.yaml model if explicitly set
         p_cfg = self.config.get("llm_providers", {}).get("providers", {}).get(prov, {})
         if p_cfg.get("model"):
             return str(p_cfg["model"])
 
-        # 3. Fallback to DEFAULT_MODELS or LIVE_DEFAULT_MODELS
         if self.DEFAULT_MODELS.get(prov):
             return str(self.DEFAULT_MODELS[prov])
         fb_list = LIVE_DEFAULT_MODELS.get(prov) or []
@@ -73,7 +70,11 @@ class LLMClient:
     def _post_json(
         self, url: str, payload: Dict[str, Any], headers: Dict[str, str]
     ) -> Dict[str, Any]:
-        req_headers = {"Content-Type": "application/json"}
+        req_headers = {
+            "Content-Type": "application/json",
+            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            "Accept": "application/json",
+        }
         req_headers.update(headers)
         body = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(url, data=body, headers=req_headers, method="POST")
@@ -195,6 +196,34 @@ class LLMClient:
             user_prompt=user_prompt,
         )
 
+    def _build_candidates(self, preferred_providers: Optional[List[str]] = None) -> List[KeySlot]:
+        """
+        Pick up to 2 keys per enabled provider so a single provider with many keys
+        doesn't consume the entire attempt budget before backup providers are tried.
+        """
+        all_candidates = self.key_manager.iter_candidate_keys(preferred_providers)
+        selected: List[KeySlot] = []
+        per_provider_count: Dict[str, int] = {}
+
+        for slot in all_candidates:
+            prov = slot.provider.lower().strip()
+            cnt = per_provider_count.get(prov, 0)
+            if cnt < 2:
+                selected.append(slot)
+                per_provider_count[prov] = cnt + 1
+            if len(selected) >= self.max_attempts_per_call:
+                break
+
+        if len(selected) < self.max_attempts_per_call:
+            used_ids = {id(s) for s in selected}
+            for slot in all_candidates:
+                if id(slot) not in used_ids:
+                    selected.append(slot)
+                if len(selected) >= self.max_attempts_per_call:
+                    break
+
+        return selected
+
     def generate_text(
         self,
         system_prompt: str,
@@ -205,7 +234,7 @@ class LLMClient:
         Try available keys in failover order with a strict attempt cap to save quota.
         Records specific error details on failed keys for Drive reporting.
         """
-        candidates = self.key_manager.iter_candidate_keys(preferred_providers)[: self.max_attempts_per_call]
+        candidates = self._build_candidates(preferred_providers)
         last_error: Optional[Exception] = None
 
         for slot in candidates:
@@ -305,7 +334,6 @@ class LLMClient:
         except Exception as exc:
             logger.warning("Falling back to deterministic local plan for '%s': %s", topic, exc)
 
-        # Safe fallback plan if all external LLMs are unreachable during a run
         return {
             "title": topic.strip() or "Visual Documentary",
             "hook": {
