@@ -13,6 +13,14 @@ def _clean_text(value: Any) -> str:
     return txt
 
 
+def _clean_hashtag(raw_tag: Any) -> str:
+    s = _clean_text(raw_tag).lstrip("#")
+    s = re.sub(r"[^A-Za-z0-9_]+", "", s)
+    if not s or len(s) < 2:
+        return ""
+    return f"#{s}"
+
+
 def _extract_json(raw: str) -> Optional[Dict[str, Any]]:
     if not raw:
         return None
@@ -59,12 +67,18 @@ def _build_chapters(scenes: List[Dict[str, Any]], is_short: bool) -> str:
     cursor_sec = 0
     used_times = set()
     for idx, sc in enumerate(scenes[:10], start=1):
+        if idx == 1:
+            cursor_sec = 0
         mm = cursor_sec // 60
         ss = cursor_sec % 60
         stamp = f"{mm:02d}:{ss:02d}"
         if stamp in used_times:
             cursor_sec += max(20, int(sc.get("duration_seconds") or 30))
-            continue
+            mm = cursor_sec // 60
+            ss = cursor_sec % 60
+            stamp = f"{mm:02d}:{ss:02d}"
+            if stamp in used_times:
+                continue
         used_times.add(stamp)
         raw_label = _clean_text(sc.get("on_screen_text") or sc.get("stage") or f"Part {idx}")
         raw_label = re.sub(r"[^A-Za-z0-9\s:_-]", "", raw_label).strip()[:42] or f"Segment {idx}"
@@ -121,13 +135,17 @@ def generate_youtube_metadata(
     clean_topic = _clean_text(topic) or "Hidden Systems and Scale"
     p_dict = plan if isinstance(plan, dict) else {}
     scenes = p_dict.get("scenes") if isinstance(p_dict.get("scenes"), list) else []
+    plan_hook = _clean_text(p_dict.get("hook"))
     kw_list = _keywords_from_topic(clean_topic, scenes)
 
-    # Rule-based high-retention baseline
     if is_short:
         default_title = f"{clean_topic[:72]} | Quick Breakdown" if len(clean_topic) <= 72 else f"{clean_topic[:88]}..."
         default_title = default_title[:100]
-        hook_line = f"Most people miss what happens inside {clean_topic} in the first few seconds."
+        hook_line = (
+            plan_hook[:170]
+            if len(plan_hook) >= 15
+            else f"Most people miss what happens inside {clean_topic} in the first few seconds."
+        )
         body_line = (
             f"A fast, clear visual breakdown of {clean_topic}—focusing on the key turning point, "
             f"real numbers, and why it matters."
@@ -142,7 +160,9 @@ def generate_youtube_metadata(
             default_title = f"{clean_topic}: What Actually Happens Beneath the Surface"
         default_title = default_title[:98]
         hook_line = (
-            f"What happens when you look closely at {clean_topic}? Behind the surface lies a chain "
+            plan_hook[:200]
+            if len(plan_hook) >= 15
+            else f"What happens when you look closely at {clean_topic}? Behind the surface lies a chain "
             f"of real-world forces that explain the outcome."
         )
         body_line = (
@@ -160,7 +180,6 @@ def generate_youtube_metadata(
     ).strip()[:4800]
     default_tags = _fit_youtube_tags(kw_list, clean_topic, is_short=is_short)
 
-    # Optional LLM enhancement with strict safe fallback
     if llm_client is not None and hasattr(llm_client, "generate_text"):
         try:
             fmt_label = "YouTube Short (<60s)" if is_short else "YouTube Long-form Documentary (8-12 min)"
@@ -184,12 +203,8 @@ def generate_youtube_metadata(
                 ai_sum = _clean_text(parsed.get("summary_line"))
                 ai_tags = parsed.get("tags") if isinstance(parsed.get("tags"), list) else []
                 ai_tags = [_clean_text(t) for t in ai_tags if _clean_text(t)]
-                ai_hash = parsed.get("hashtags") if isinstance(parsed.get("hashtags"), list) else []
-                ai_hash = [
-                    (h if str(h).startswith("#") else f"#{_clean_text(h).replace(' ', '')}")
-                    for h in ai_hash
-                    if _clean_text(h)
-                ][:5]
+                raw_hash = parsed.get("hashtags") if isinstance(parsed.get("hashtags"), list) else []
+                ai_hash = [h for h in (_clean_hashtag(x) for x in raw_hash) if h][:5]
 
                 final_title = ai_title if len(ai_title) >= 8 else default_title
                 final_hook = ai_hook if len(ai_hook) >= 12 else hook_line
