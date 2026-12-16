@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import asyncio
-import json
 import logging
 import math
 import re
@@ -15,6 +13,7 @@ from PIL import Image, ImageDraw
 
 from src.footage import FootageFetcher
 from src.visuals import VisualGenerator
+from src.voice import VoiceEngine
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +28,7 @@ class DocumentaryRenderer:
         self.config = config
         self.footage = footage or FootageFetcher(config)
         self.visuals = VisualGenerator(config)
+        self.voice = VoiceEngine(config)
 
         render_cfg = config.get("render", {}) or {}
         docu_cfg = config.get("documentary", {}) or {}
@@ -41,25 +41,19 @@ class DocumentaryRenderer:
         self.crf: int = int(render_cfg.get("crf", 21))
         self.preset: str = str(render_cfg.get("preset", "medium"))
 
-        # Allow long-form scenes (8-12 min documentary support)
         self.max_scene_sec: float = float(render_cfg.get("max_scene_duration_seconds", 65.0))
         self.min_duration_sec: float = float(docu_cfg.get("min_duration_seconds", 480.0))
         self.max_duration_sec: float = float(docu_cfg.get("max_duration_seconds", 720.0))
         self.target_duration_sec: float = float(docu_cfg.get("target_duration_seconds", 600.0))
         self.words_per_second: float = float(docu_cfg.get("words_per_second", 2.35))
-
-        self.enable_tts: bool = bool(render_cfg.get("enable_tts", True))
-        self.tts_voice: str = str(render_cfg.get("tts_voice", "en-US-GuyNeural"))
         self.enable_captions: bool = bool(render_cfg.get("enable_captions", True))
 
         self.retries: int = max(0, int(render_cfg.get("retries_per_step", 2)))
         self.backoff_sec: float = float(render_cfg.get("retry_backoff_seconds", 3))
 
-        work_dir = Path(config.get("project", {}).get("work_dir", "/tmp/docu_work"))
+        work_dir = Path((config.get("project", {}) or {}).get("work_dir", "/tmp/docu_work"))
         self.build_dir = work_dir / "build"
-        self.audio_dir = self.build_dir / "audio"
         self.build_dir.mkdir(parents=True, exist_ok=True)
-        self.audio_dir.mkdir(parents=True, exist_ok=True)
 
     def _run_ffmpeg(self, args: List[str], step_name: str) -> None:
         cmd = ["ffmpeg", "-y", *args]
@@ -96,103 +90,6 @@ class DocumentaryRenderer:
 
         raise RuntimeError(f"{step_name} exhausted retries: {last_err}")
 
-    def _probe_media_duration(self, media_path: Path) -> Optional[float]:
-        if not media_path.exists() or shutil.which("ffprobe") is None:
-            return None
-        try:
-            proc = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v",
-                    "quiet",
-                    "-print_format",
-                    "json",
-                    "-show_format",
-                    str(media_path),
-                ],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                check=False,
-            )
-            if proc.returncode == 0 and proc.stdout:
-                data = json.loads(proc.stdout)
-                dur = data.get("format", {}).get("duration")
-                if dur is not None:
-                    val = float(dur)
-                    if val > 0:
-                        return val
-        except Exception:
-            pass
-        return None
-
-    async def _synth_edge_tts_async(self, text: str, out_mp3: Path) -> bool:
-        try:
-            import edge_tts  # type: ignore
-
-            communicate = edge_tts.Communicate(text, voice=self.tts_voice)
-            await communicate.save(str(out_mp3))
-            return out_mp3.exists() and out_mp3.stat().st_size > 200
-        except Exception:
-            return False
-
-    def _synthesize_narration_audio(self, text: str, stem_name: str) -> Optional[Path]:
-        cleaned = " ".join((text or "").split()).strip()
-        if not cleaned or not self.enable_tts:
-            return None
-
-        out_wav = self.audio_dir / f"{stem_name}.wav"
-        if out_wav.exists() and out_wav.stat().st_size > 200:
-            return out_wav
-
-        out_mp3 = self.audio_dir / f"{stem_name}.mp3"
-        synth_ok = False
-
-        # 1. Try edge-tts if available
-        try:
-            loop = asyncio.new_event_loop()
-            try:
-                synth_ok = loop.run_until_complete(self._synth_edge_tts_async(cleaned, out_mp3))
-            finally:
-                loop.close()
-        except Exception:
-            synth_ok = False
-
-        # 2. Fallback to gTTS if edge-tts isn't available/reachable
-        if not synth_ok:
-            try:
-                from gtts import gTTS  # type: ignore
-
-                tts = gTTS(text=cleaned, lang="en", slow=False)
-                tts.save(str(out_mp3))
-                synth_ok = out_mp3.exists() and out_mp3.stat().st_size > 200
-            except Exception:
-                synth_ok = False
-
-        if not synth_ok or not out_mp3.exists():
-            return None
-
-        # Normalize to 44.1kHz stereo WAV for exact duration probing & concat sync
-        try:
-            self._run_ffmpeg(
-                [
-                    "-i",
-                    str(out_mp3),
-                    "-ar",
-                    "44100",
-                    "-ac",
-                    "2",
-                    "-c:a",
-                    "pcm_s16le",
-                    str(out_wav),
-                ],
-                step_name=f"norm_audio_{stem_name}",
-            )
-            return out_wav if out_wav.exists() else None
-        except Exception as exc:
-            logger.warning("TTS audio normalization failed for '%s': %s", stem_name, exc)
-            return None
-
     @staticmethod
     def _escape_drawtext(text: str) -> str:
         t = (text or "").replace("\\", "\\\\").replace(":", "\\:").replace("'", "")
@@ -224,14 +121,10 @@ class DocumentaryRenderer:
         duration: float,
         index: int,
     ) -> str:
-        """
-        Build 2D / 2.5D / 3D / stock motion filter chain synced to scene duration.
-        """
         stype = str(scene.get("scene_type") or "").lower()
         mstyle = str(scene.get("motion_style") or "").lower()
         cmotion = str(scene.get("camera_motion") or "").lower()
 
-        # Classify motion mode
         if not mstyle:
             if stype in ("board_sketch", "math_visual", "live_route_map"):
                 mstyle = "2d_graphic"
@@ -252,9 +145,7 @@ class DocumentaryRenderer:
         filters: List[str] = []
 
         if not is_video:
-            # Animated 2.5D / 3D / 2D motion on still visuals or diagrams
             if mstyle == "25d_parallax" or "parallax" in cmotion or "ken_burns" in cmotion:
-                # Smooth 2.5D pan + depth zoom
                 if index % 2 == 1:
                     zp = (
                         f"zoompan=z='min(zoom+0.0008,1.18)':"
@@ -269,7 +160,6 @@ class DocumentaryRenderer:
                     )
                 filters.append(f"scale=2304:1296:force_original_aspect_ratio=increase,crop=2304:1296,{zp}")
             elif mstyle == "3d_render" or "orbit" in cmotion or "dolly" in cmotion:
-                # 3D-style dynamic dolly-in & subtle lateral shift
                 zp = (
                     f"zoompan=z='min(zoom+0.0010,1.22)':"
                     f"x='(iw-iw/zoom)*0.5 + (iw*0.06)*sin(2*PI*on/{frames})':"
@@ -278,7 +168,6 @@ class DocumentaryRenderer:
                 )
                 filters.append(f"scale=2304:1296:force_original_aspect_ratio=increase,crop=2304:1296,{zp}")
             else:
-                # Clean 2D board / math / map gentle zoom-in
                 zp = (
                     f"zoompan=z='min(zoom+0.0005,1.10)':"
                     f"x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':"
@@ -286,7 +175,6 @@ class DocumentaryRenderer:
                 )
                 filters.append(f"{base_pad},{zp}")
         else:
-            # Video footage: apply subtle motion/zoom + clean frame normalization
             if mstyle == "3d_render" or "zoom" in cmotion:
                 filters.append(
                     f"scale=2112:1188:force_original_aspect_ratio=increase,"
@@ -296,13 +184,11 @@ class DocumentaryRenderer:
             else:
                 filters.append(base_pad)
 
-        # Optional clean caption / voice-sync subtitle strip
         if self.enable_captions:
             narration = str(scene.get("narration") or "").strip()
             wrapped = self._wrap_caption(narration, max_chars=56)
             safe_cap = self._escape_drawtext(wrapped)
             if safe_cap and shutil.which("ffmpeg"):
-                # Subtle bottom bar + readable caption text
                 filters.append(
                     f"drawbox=x=120:y={self.height-145}:w={self.width-240}:h=92:color=black@0.55:t=fill,"
                     f"drawtext=text='{safe_cap}':fontcolor=white:fontsize=28:"
@@ -313,9 +199,6 @@ class DocumentaryRenderer:
         return ",".join(filters)
 
     def _resolve_scene_media(self, scene: Dict[str, Any], title: str) -> Tuple[str, bool]:
-        """
-        Return (local_media_path, is_video) for a scene.
-        """
         scene_id = int(scene.get("scene_id", 1))
         scene_type = str(scene.get("scene_type") or "board_sketch").lower()
         motion_style = str(scene.get("motion_style") or "").lower()
@@ -335,14 +218,10 @@ class DocumentaryRenderer:
             return self.visuals.render_route_map(scene_id, title, waypoints), False
 
         want_media = "image" if (media_type == "image" or motion_style == "25d_parallax") else "video"
-        fetched = self.footage.fetch_first_match(
-            query=query,
-            media_type=want_media,
-        )
+        fetched = self.footage.fetch_first_match(query=query, media_type=want_media)
         if fetched and fetched.local_path and Path(fetched.local_path).exists():
             return fetched.local_path, fetched.media_type == "video"
 
-        # Secondary attempt with opposite media type before board fallback
         alt_media = "video" if want_media == "image" else "image"
         fetched_alt = self.footage.fetch_first_match(query=query, media_type=alt_media)
         if fetched_alt and fetched_alt.local_path and Path(fetched_alt.local_path).exists():
@@ -352,10 +231,6 @@ class DocumentaryRenderer:
         return self.visuals.render_board_sketch(scene_id, title, fallback_lines), False
 
     def _balance_scenes_for_longform(self, scenes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """
-        Ensure total duration sits cleanly within [min_duration_sec, max_duration_sec] (8-12 min)
-        while preserving narration word timing.
-        """
         if not scenes:
             return scenes
 
@@ -390,14 +265,13 @@ class DocumentaryRenderer:
         planned_dur = max(4.0, min(self.max_scene_sec, raw_dur))
 
         narration = str(scene.get("narration") or "").strip()
-        audio_path = self._synthesize_narration_audio(narration, f"scene_{index:02d}")
-        audio_dur = self._probe_media_duration(audio_path) if audio_path else None
-
-        # Sync visual duration to spoken narration length so voice & footage stay aligned
-        if audio_dur is not None and audio_dur > 0:
-            duration = max(planned_dur, min(self.max_scene_sec + 15.0, audio_dur + 1.0))
-        else:
-            duration = planned_dur
+        voice_res = self.voice.synthesize(
+            text=narration,
+            stem_name=f"scene_{index:02d}",
+            min_duration=planned_dur,
+        )
+        audio_path = Path(voice_res.audio_path) if voice_res.audio_path else None
+        duration = max(planned_dur, min(self.max_scene_sec + 20.0, voice_res.duration_seconds + 0.8))
 
         media_path, is_video = self._resolve_scene_media(scene, title)
         clip_out = self.build_dir / f"scene_{index:02d}.mp4"
