@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import math
 import os
 import re
+import urllib.parse
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageFont
+
+try:
+    import requests
+except Exception:
+    requests = None  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -134,7 +140,6 @@ def _extract_punchy_headline(topic: str, plan: Optional[Dict[str, Any]] = None) 
     if len(headline) > 22:
         headline = headline[:22].rsplit(" ", 1)[0].strip() or headline[:20]
 
-    # Kicker badge (short 1-2 word tag)
     kicker = "REVEALED"
     if isinstance(plan, dict):
         p_title = _clean_line(plan.get("title"))
@@ -145,6 +150,81 @@ def _extract_punchy_headline(topic: str, plan: Optional[Dict[str, Any]] = None) 
         elif any(k in p_title.lower() for k in ("how", "inside", "works")):
             kicker = "INSIDE LOOK"
     return kicker, headline
+
+
+def _save_valid_image_bytes(raw_bytes: bytes, cache_file: Path) -> Optional[Path]:
+    if not raw_bytes or len(raw_bytes) < 15_000:
+        return None
+    try:
+        with Image.open(BytesIO(raw_bytes)) as im:
+            rgb = im.convert("RGB")
+            if rgb.width < 256 or rgb.height < 144:
+                return None
+            cache_file.parent.mkdir(parents=True, exist_ok=True)
+            rgb.save(str(cache_file), format="JPEG", quality=90)
+            return cache_file
+    except Exception:
+        return None
+
+
+def _generate_optional_ai_asset(
+    topic: str,
+    pal_name: str,
+    cache_file: Path,
+    api_key: str = "",
+    api_url: str = "",
+    model: str = "",
+) -> Optional[Path]:
+    """Only runs when a dedicated thumbnail API key/URL is explicitly configured."""
+    clean_key = (api_key or "").strip()
+    clean_url = (api_url or "").strip()
+    clean_model = (model or "").strip()
+    if not clean_key and not clean_url:
+        return None
+
+    if cache_file.exists() and cache_file.stat().st_size > 15_000:
+        try:
+            with Image.open(cache_file) as im:
+                im.verify()
+            return cache_file
+        except Exception:
+            pass
+
+    if requests is None:
+        return None
+
+    prompt = (
+        f"Cinematic documentary scene depicting {topic}, {pal_name.replace('_', ' ')} atmosphere, "
+        f"dramatic lighting, photorealistic, no text, no watermark"
+    )
+    seed = int(hashlib.md5(prompt.encode("utf-8")).hexdigest()[:6], 16)
+    headers: Dict[str, str] = {}
+    if clean_key:
+        headers["Authorization"] = f"Bearer {clean_key}"
+
+    try:
+        if clean_url:
+            payload: Dict[str, Any] = {"inputs": prompt[:380]}
+            if clean_model:
+                payload["parameters"] = {"seed": seed}
+            resp = requests.post(clean_url, headers=headers, json=payload, timeout=20)
+            if resp.status_code == 200 and resp.content:
+                return _save_valid_image_bytes(resp.content, cache_file)
+        elif clean_key:
+            target_model = clean_model or "black-forest-labs/FLUX.1-schnell"
+            hf_url = f"https://api-inference.huggingface.co/models/{target_model}"
+            resp = requests.post(
+                hf_url,
+                headers=headers,
+                json={"inputs": prompt[:380], "parameters": {"seed": seed}},
+                timeout=20,
+            )
+            if resp.status_code == 200 and resp.content:
+                return _save_valid_image_bytes(resp.content, cache_file)
+    except Exception as exc:
+        logger.debug("Optional thumbnail API skipped: %s", exc)
+
+    return None
 
 
 def _find_best_visual_asset(
@@ -261,10 +341,33 @@ class ThumbnailEngine:
 
     def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
         self.config: Dict[str, Any] = config or {}
+        t_cfg = self.config.get("thumbnail") if isinstance(self.config.get("thumbnail"), dict) else {}
         p_cfg = self.config.get("project") if isinstance(self.config.get("project"), dict) else {}
+
+        self.api_key: str = str(
+            t_cfg.get("api_key")
+            or os.environ.get("THUMBNAIL_IMAGE_API_KEY")
+            or os.environ.get("THUMBNAIL_API_KEY")
+            or ""
+        ).strip()
+        self.api_url: str = str(
+            t_cfg.get("api_url")
+            or os.environ.get("THUMBNAIL_IMAGE_API_URL")
+            or os.environ.get("THUMBNAIL_API_URL")
+            or ""
+        ).strip()
+        self.model: str = str(
+            t_cfg.get("model")
+            or os.environ.get("THUMBNAIL_IMAGE_MODEL")
+            or ""
+        ).strip()
+        self.use_ai_art: bool = bool(t_cfg.get("use_ai_art", False)) and bool(self.api_key or self.api_url)
+
         self.work_dir = Path(str(p_cfg.get("work_dir") or "/tmp/docu_work"))
         self.out_dir = self.work_dir / "build" / "thumbnails"
+        self.ai_cache_dir = self.work_dir / "ai_thumb_cache"
         self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.ai_cache_dir.mkdir(parents=True, exist_ok=True)
 
     def generate_thumbnail(
         self,
@@ -286,13 +389,26 @@ class ThumbnailEngine:
 
         try:
             canvas = _make_gradient_bg(width, height, pal["bg_top"], pal["bg_bottom"])
-            asset = _find_best_visual_asset(plan=plan, work_dir=self.work_dir)
+            asset: Optional[Path] = None
+
+            if self.use_ai_art:
+                ai_hash = hashlib.sha256(f"{topic}|{pal['name']}|{self.model}".encode("utf-8")).hexdigest()[:20]
+                asset = _generate_optional_ai_asset(
+                    topic=topic,
+                    pal_name=str(pal["name"]),
+                    cache_file=self.ai_cache_dir / f"ai_{ai_hash}.jpg",
+                    api_key=self.api_key,
+                    api_url=self.api_url,
+                    model=self.model,
+                )
+
+            if asset is None:
+                asset = _find_best_visual_asset(plan=plan, work_dir=self.work_dir)
 
             if asset and asset.exists():
                 try:
                     with Image.open(asset) as raw_img:
                         rgb = raw_img.convert("RGB")
-                        # Fill left/hero region or full bleed with subtle contrast boost
                         scale = max(width / max(1, rgb.width), height / max(1, rgb.height))
                         nw = max(width, int(round(rgb.width * scale)))
                         nh = max(height, int(round(rgb.height * scale)))
@@ -307,15 +423,11 @@ class ThumbnailEngine:
                 except Exception:
                     pass
 
-            # Create RGBA overlay for dramatic split/vignette & high-contrast typography panel
             overlay = Image.new("RGBA", (width, height), (0, 0, 0, 0))
             odraw = ImageDraw.Draw(overlay)
-
-            # Edge vignette
             odraw.rectangle([0, 0, width, height], fill=(4, 8, 16, 75))
 
             if plat == "facebook":
-                # Facebook Page layout: clean bottom-left & top-left safe framing so feed UI doesn't clip
                 odraw.rectangle([0, height - 290, width, height], fill=(6, 10, 18, 215))
                 odraw.rectangle([0, height - 296, width, height - 290], fill=(*pal["accent"], 235))
                 panel_x0, panel_y0 = 56, height - 255
@@ -323,7 +435,6 @@ class ThumbnailEngine:
                 title_size = 76 if not is_short else 68
                 kicker_size = 28
             else:
-                # YouTube layout: high-impact right/left split panel for instant CTR readability
                 panel_left = int(width * 0.44)
                 odraw.polygon(
                     [
@@ -344,7 +455,6 @@ class ThumbnailEngine:
                 title_size = 84 if not is_short else 74
                 kicker_size = 30
 
-            # Decorative radar/accent ring on left visual area
             ring_cx = 230 if plat != "facebook" else width - 165
             ring_cy = 340 if plat != "facebook" else 155
             for rad, alpha, w_line in [(140, 65, 3), (95, 110, 2), (45, 150, 2)]:
@@ -354,7 +464,6 @@ class ThumbnailEngine:
                     width=w_line,
                 )
 
-            # Kicker pill badge
             k_font = _load_font(kicker_size)
             kw_box, kh_box = _text_size(odraw, kicker, k_font)
             pill_w = kw_box + 36
@@ -373,7 +482,6 @@ class ThumbnailEngine:
                 fill=(255, 255, 255, 255),
             )
 
-            # Main headline lines (auto-fit font size if needed)
             h_font = _load_font(title_size)
             lines = _wrap_lines_to_width(odraw, headline, h_font, max_width=panel_w, max_lines=3)
             if not lines:
@@ -394,7 +502,6 @@ class ThumbnailEngine:
                 )
                 line_y += line_step
 
-            # Subtle accent bar below headline
             bar_w = min(panel_w, max(140, int(panel_w * 0.55)))
             odraw.rounded_rectangle(
                 [panel_x0, line_y + 10, panel_x0 + bar_w, line_y + 20],
@@ -402,7 +509,6 @@ class ThumbnailEngine:
                 fill=(*pal["accent"], 255),
             )
 
-            # Bottom corner platform indicator tag
             tag_label = "FB REEL" if (plat == "facebook" and is_short) else (
                 "FACEBOOK PAGE" if plat == "facebook" else ("YT SHORTS" if is_short else "YOUTUBE")
             )
@@ -426,7 +532,6 @@ class ThumbnailEngine:
         except Exception as exc:
             logger.warning("Primary thumbnail generation failed (%s): %s", plat, exc)
 
-        # Emergency ultra-safe fallback PNG so pipeline never fails on thumbnail
         try:
             fb_img = Image.new("RGB", (width, height), (12, 18, 32))
             fdraw = ImageDraw.Draw(fb_img)
