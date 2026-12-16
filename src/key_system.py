@@ -1,24 +1,30 @@
+from __future__ import annotations
+
 import hashlib
 import json
+import logging
 import os
 import random
 import time
 import urllib.request
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+logger = logging.getLogger(__name__)
 
 DEFAULT_MODELS: Dict[str, List[str]] = {
     "gemini": [
         "gemini-2.5-flash",
+        "gemini-flash-latest",
         "gemini-2.0-flash",
-        "gemini-1.5-flash",
     ],
     "groq": [
         "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
         "llama-3.1-8b-instant",
-        "mixtral-8x7b-32768",
     ],
     "openrouter": [
         "openrouter/free",
@@ -40,22 +46,23 @@ def mask_secret(key: str) -> str:
 
 def parse_keys_from_env(env_var: str) -> List[str]:
     """Parse comma-, semicolon-, or newline-separated keys from an environment variable."""
-    raw = os.environ.get(env_var, "")
-    if not raw:
+    raw = os.getenv(env_var, "")
+    if not raw.strip():
         return []
-    parts = raw.replace("\r\n", "\n").replace(";", ",").replace("\n", ",").split(",")
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n").replace(";", ",")
     keys: List[str] = []
     seen = set()
-    for item in parts:
-        k = item.strip().strip('"').strip("'")
-        if k and k not in seen:
-            seen.add(k)
-            keys.append(k)
+    for line in normalized.split("\n"):
+        for token in line.split(","):
+            cleaned = token.strip().strip('"').strip("'")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                keys.append(cleaned)
     return keys
 
 
 def _http_get_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: int = 12) -> Optional[Dict[str, Any]]:
-    req_headers = {"User-Agent": "yt-auto20-key-system/1.2"}
+    req_headers = {"User-Agent": "yt-auto20-key-system/2.1"}
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers, method="GET")
@@ -74,7 +81,7 @@ def discover_live_models(
     ttl_seconds: int = 21600,
 ) -> List[str]:
     """
-    Fetch active models online from provider endpoints with caching and safe fallback.
+    Fetch active text/chat models online from provider endpoints with caching and safe fallback.
     Never raises on network/API failure.
     """
     provider = provider.lower().strip()
@@ -106,7 +113,7 @@ def discover_live_models(
                     if "generateContent" not in methods:
                         continue
                     name = (m.get("name") or "").replace("models/", "").strip()
-                    if not name or any(bad in name for bad in ["embedding", "aqa", "imagen", "veo", "tts"]):
+                    if not name or any(bad in name for bad in ["embedding", "aqa", "imagen", "veo", "tts", "image"]):
                         continue
                     is_exp = any(tag in name for tag in ["exp", "preview", "experimental"])
                     if "flash" in name:
@@ -126,22 +133,33 @@ def discover_live_models(
             url = "https://api.groq.com/openai/v1/models"
             data = _http_get_json(url, headers={"Authorization": f"Bearer {sample_api_key}"})
             if data and isinstance(data.get("data"), list):
+                skip_tokens = [
+                    "whisper",
+                    "guard",
+                    "distil-whisper",
+                    "orpheus",
+                    "playai",
+                    "tts",
+                    "audio",
+                ]
                 active_ids = [
                     (item.get("id") or "").strip()
                     for item in data["data"]
-                    if (item.get("active", True) is not False) and item.get("id")
+                    if (item.get("active", True) is not False)
+                    and item.get("id")
+                    and not any(tok in str(item.get("id")).lower() for tok in skip_tokens)
                 ]
                 preferred_order = [
                     "llama-3.3-70b-versatile",
+                    "openai/gpt-oss-120b",
+                    "openai/gpt-oss-20b",
                     "llama-3.1-8b-instant",
+                    "qwen/qwen3.8-27b",
                     "gemma2-9b-it",
                     "mixtral-8x7b-32768",
                 ]
                 ordered = [m for m in preferred_order if m in active_ids]
-                remaining = [
-                    m for m in active_ids
-                    if m not in ordered and not any(skip in m for skip in ["whisper", "guard", "distil-whisper"])
-                ]
+                remaining = [m for m in active_ids if m not in ordered]
                 discovered = ordered + remaining
 
         elif provider == "openrouter":
@@ -186,33 +204,38 @@ def discover_live_models(
     return final_models
 
 
+@dataclass
 class KeySlot:
-    """Tracks health, cooldowns, errors, and performance of a single API key."""
+    provider: str
+    index: int
+    secret: str
+    base_cooldown: float = 120.0
+    cooldown_until: float = 0.0
+    failures: int = 0
+    consecutive_failures: int = 0
+    uses: int = 0
+    success_count: int = 0
+    health_score: float = 100.0
+    avg_latency_ms: Optional[float] = None
+    last_error_category: str = "none"
+    last_error_reason: str = ""
+    last_error_at: Optional[str] = None
+    last_success_at: Optional[str] = None
 
-    def __init__(self, provider: str, index: int, secret: str, base_cooldown: int = 120):
-        self.provider = provider
-        self.index = index
-        self.label = f"{provider}#key_{index}"
-        self.secret = secret
-        self.masked = mask_secret(secret)
-        self.fingerprint = hashlib.sha256(secret.encode("utf-8")).hexdigest()[:10]
-        self.base_cooldown = max(15, int(base_cooldown))
+    @property
+    def masked(self) -> str:
+        return mask_secret(self.secret)
 
-        self.health_score: float = 100.0
-        self.success_count: int = 0
-        self.failure_count: int = 0
-        self.consecutive_failures: int = 0
-        self.cooldown_until: float = 0.0
-        self.last_error_category: str = "none"
-        self.last_error_reason: str = ""
-        self.last_error_at: Optional[str] = None
-        self.last_success_at: Optional[str] = None
-        self.avg_latency_ms: Optional[float] = None
-        self.disabled_permanently: bool = False
+    @property
+    def fingerprint(self) -> str:
+        return hashlib.sha256(self.secret.encode("utf-8")).hexdigest()[:10]
+
+    @property
+    def label(self) -> str:
+        tail = self.secret[-4:] if len(self.secret) >= 4 else "****"
+        return f"{self.provider}#key_{self.index}(...{tail})"
 
     def is_available(self, now: Optional[float] = None) -> bool:
-        if self.disabled_permanently:
-            return False
         ts = time.time() if now is None else now
         return ts >= self.cooldown_until
 
@@ -235,11 +258,8 @@ class KeySlot:
                 self.avg_latency_ms = round((self.avg_latency_ms * 0.7) + (latency_ms * 0.3), 1)
 
     @staticmethod
-    def classify_error(exc: Exception) -> Tuple[str, str, bool]:
-        """Classify exception into (category, short_reason, is_quota_or_auth)."""
-        msg = str(exc).strip()
+    def classify_error_text(msg: str) -> Tuple[str, str, bool]:
         low = msg.lower()
-
         if any(tok in low for tok in ["401", "unauthorized", "invalid api key", "api_key_invalid", "permission_denied", "403"]):
             return "auth_or_permission", msg[:240] or "Authentication/permission failed", True
         if any(tok in low for tok in ["429", "quota", "rate limit", "resource_exhausted", "too many requests"]):
@@ -248,32 +268,47 @@ class KeySlot:
             return "model_not_found", msg[:240] or "Model not found or deprecated", False
         if any(tok in low for tok in ["timeout", "timed out", "connection", "503", "502", "500", "unavailable"]):
             return "transient_network_or_5xx", msg[:240] or "Transient network or server error", False
-        return "other_error", msg[:240] or exc.__class__.__name__, False
+        return "other_error", msg[:240] or "Unknown error", False
 
-    def record_failure(self, exc: Exception, logger: Optional[Any] = None) -> Tuple[int, bool]:
-        category, reason, is_quota_auth = self.classify_error(exc)
-        self.failure_count += 1
+    def record_failure(
+        self,
+        exc_or_msg: Any,
+        is_quota_or_auth: Optional[bool] = None,
+        custom_cooldown: Optional[float] = None,
+        log_ref: Optional[Any] = None,
+    ) -> Tuple[int, bool]:
+        msg = str(exc_or_msg).strip()
+        category, reason, inferred_qa = self.classify_error_text(msg)
+        qa = inferred_qa if is_quota_or_auth is None else bool(is_quota_or_auth)
+
+        self.failures += 1
         self.consecutive_failures += 1
         self.last_error_category = category
         self.last_error_reason = reason
         self.last_error_at = datetime.now(timezone.utc).isoformat()
 
-        multiplier = 2 ** min(self.consecutive_failures - 1, 5)
-        quota_factor = 2 if is_quota_auth else 1
-        jitter = random.uniform(0.85, 1.2)
-        cooldown_sec = int(self.base_cooldown * multiplier * quota_factor * jitter)
-        cooldown_sec = min(cooldown_sec, 3600)
+        if custom_cooldown is not None:
+            cooldown_sec = int(max(5.0, float(custom_cooldown)))
+        else:
+            multiplier = 2 ** min(self.consecutive_failures - 1, 5)
+            qa_factor = 2.0 if qa else 1.0
+            jitter = random.uniform(0.85, 1.2)
+            cooldown_sec = int(min(3600.0, max(5.0, self.base_cooldown * multiplier * qa_factor * jitter)))
 
         self.cooldown_until = time.time() + cooldown_sec
-        penalty = 25.0 if is_quota_auth else 12.0
+        penalty = 25.0 if qa else 12.0
         self.health_score = max(0.0, self.health_score - penalty)
 
-        if logger:
-            logger.warning(
-                f"Key failed ({self.label}({self.masked})) [{category}] -> cooldown {cooldown_sec}s "
-                f"(quota/auth={is_quota_auth}) | reason: {reason[:120]}"
-            )
-        return cooldown_sec, is_quota_auth
+        target_logger = log_ref or logger
+        target_logger.warning(
+            "Key failed (%s) [%s] -> cooldown %ds (quota/auth=%s) | reason: %s",
+            self.label,
+            category,
+            cooldown_sec,
+            qa,
+            reason[:120],
+        )
+        return cooldown_sec, qa
 
     def to_report_dict(self) -> Dict[str, Any]:
         now = time.time()
@@ -288,8 +323,9 @@ class KeySlot:
             "available_now": avail,
             "cooldown_remaining_sec": self.remaining_cooldown(now),
             "health_score": round(self.health_score, 1),
+            "uses": self.uses,
             "success_count": self.success_count,
-            "failure_count": self.failure_count,
+            "failure_count": self.failures,
             "consecutive_failures": self.consecutive_failures,
             "avg_latency_ms": self.avg_latency_ms,
             "last_error_category": self.last_error_category,
@@ -299,104 +335,98 @@ class KeySlot:
         }
 
 
+@dataclass
+class ProviderPool:
+    name: str
+    enabled: bool
+    env_var: str
+    cooldown_seconds: float
+    max_retries_per_key: int
+    slots: List[KeySlot] = field(default_factory=list)
+    cursor: int = 0
+
+
 class KeySystem:
     """
     Quota-conscious multi-provider API key + live model discovery + health reporting system.
+    Backward-compatible with KeyManager methods (`get_key`, `mark_success`, `mark_failure`, `iter_candidate_keys`, `summary`).
     """
 
     def __init__(
         self,
         config: Optional[Dict[str, Any]] = None,
         work_dir: str = "/tmp/docu_work",
+        custom_logger: Optional[Any] = None,
         logger: Optional[Any] = None,
-    ):
-        self.config = config or {}
+    ) -> None:
+        cfg = config or {}
+        llm_cfg = cfg.get("llm_providers", {})
         self.work_dir = Path(work_dir)
-        self.logger = logger
+        self.logger = custom_logger or logger or globals()["logger"]
         self.cache_file = self.work_dir / "state" / "live_models_cache.json"
         self.local_report_dir = self.work_dir / "key_reports"
 
-        llm_cfg = self.config.get("llm_providers") or {}
         self.failover_order: List[str] = [
-            p.lower().strip() for p in (llm_cfg.get("failover_order") or ["gemini", "groq", "openrouter"])
+            str(p).lower().strip()
+            for p in llm_cfg.get("failover_order", ["gemini", "groq", "openrouter"])
         ]
-        providers_cfg = llm_cfg.get("providers") or {}
-
-        self.slots_by_provider: Dict[str, List[KeySlot]] = {}
+        providers_cfg: Dict[str, Any] = llm_cfg.get("providers", {})
+        self.pools: Dict[str, ProviderPool] = {}
         self.models_by_provider: Dict[str, List[str]] = {}
-        self._rr_cursor: Dict[str, int] = {}
 
-        all_providers = list(dict.fromkeys(self.failover_order + list(providers_cfg.keys())))
+        ordered_names: List[str] = []
+        for name in self.failover_order:
+            if name not in ordered_names:
+                ordered_names.append(name)
+        for name in providers_cfg.keys():
+            norm = str(name).lower().strip()
+            if norm not in ordered_names:
+                ordered_names.append(norm)
 
-        for provider in all_providers:
-            pcfg = providers_cfg.get(provider) or {}
-            enabled = bool(pcfg.get("enabled", True))
-            env_var = pcfg.get("env_var") or f"{provider.upper()}_API_KEYS"
-            cooldown = int(pcfg.get("cooldown_seconds", 120))
-            keys = parse_keys_from_env(env_var) if enabled else []
+        for name in ordered_names:
+            p_cfg = providers_cfg.get(name) or providers_cfg.get(name.upper()) or {}
+            enabled = bool(p_cfg.get("enabled", True))
+            env_var = str(p_cfg.get("env_var") or f"{name.upper()}_API_KEYS")
+            cooldown_sec = float(p_cfg.get("cooldown_seconds", 120))
+            max_retries = int(p_cfg.get("max_retries_per_key", 1))
 
-            slots = [KeySlot(provider=provider, index=i + 1, secret=k, base_cooldown=cooldown) for i, k in enumerate(keys)]
-            self.slots_by_provider[provider] = slots
-            self._rr_cursor[provider] = 0
+            raw_keys = parse_keys_from_env(env_var) if enabled else []
+            slots = [
+                KeySlot(provider=name, index=idx + 1, secret=k, base_cooldown=max(5.0, cooldown_sec))
+                for idx, k in enumerate(raw_keys)
+            ]
+            self.pools[name] = ProviderPool(
+                name=name,
+                enabled=enabled,
+                env_var=env_var,
+                cooldown_seconds=max(5.0, cooldown_sec),
+                max_retries_per_key=max(1, max_retries),
+                slots=slots,
+            )
 
-            sample_key = keys[0] if keys else None
-            self.models_by_provider[provider] = discover_live_models(
-                provider=provider,
+            sample_key = raw_keys[0] if raw_keys else None
+            self.models_by_provider[name] = discover_live_models(
+                provider=name,
                 sample_api_key=sample_key,
                 cache_path=self.cache_file,
             )
 
-    def refresh_models(self, provider: Optional[str] = None, force: bool = False) -> Dict[str, List[str]]:
-        targets = [provider] if provider else list(self.models_by_provider.keys())
-        ttl = 0 if force else 21600
-        for p in targets:
-            slots = self.slots_by_provider.get(p) or []
-            sample_key = slots[0].secret if slots else None
-            self.models_by_provider[p] = discover_live_models(
-                provider=p,
-                sample_api_key=sample_key,
-                cache_path=self.cache_file,
-                ttl_seconds=ttl,
-            )
-        return self.models_by_provider
+    def get_key(self, provider: str) -> Optional[KeySlot]:
+        prov = provider.lower().strip()
+        pool = self.pools.get(prov)
+        if not pool or not pool.enabled or not pool.slots:
+            return None
 
-    def summary(self) -> Dict[str, Any]:
-        out: Dict[str, Any] = {}
-        for provider, slots in self.slots_by_provider.items():
-            avail = sum(1 for s in slots if s.is_available())
-            out[provider] = {
-                "enabled": len(slots) > 0,
-                "total_keys": len(slots),
-                "available_keys": avail,
-                "models_count": len(self.models_by_provider.get(provider) or []),
-            }
-        return out
-
-    def get_ordered_slots(self, provider: str) -> List[KeySlot]:
-        slots = list(self.slots_by_provider.get(provider) or [])
-        if not slots:
-            return []
         now = time.time()
-        cursor = self._rr_cursor.get(provider, 0) % len(slots)
-        rotated = slots[cursor:] + slots[:cursor]
-        self._rr_cursor[provider] = (cursor + 1) % len(slots)
-
-        available = [s for s in rotated if s.is_available(now)]
-        cooling = [s for s in rotated if not s.is_available(now)]
-
-        available.sort(key=lambda s: (-s.health_score, s.avg_latency_ms if s.avg_latency_ms is not None else 999999.0))
-        cooling.sort(key=lambda s: s.remaining_cooldown(now))
-        return available + cooling
-
-    def iter_candidate_keys(self, preferred_providers: Optional[List[str]] = None) -> List[KeySlot]:
-        order = [p.lower().strip() for p in (preferred_providers or self.failover_order)]
-        candidates: List[KeySlot] = []
-        now = time.time()
-        for prov in order:
-            for slot in self.slots_by_provider.get(prov) or []:
-                if slot.is_available(now):
-                    candidates.append(slot)
-        return candidates
+        total = len(pool.slots)
+        for offset in range(total):
+            idx = (pool.cursor + offset) % total
+            slot = pool.slots[idx]
+            if slot.is_available(now):
+                pool.cursor = (idx + 1) % total
+                slot.uses += 1
+                return slot
+        return None
 
     def mark_success(self, slot: KeySlot, latency_ms: float = 0.0) -> None:
         slot.record_success(latency_ms=latency_ms)
@@ -408,8 +438,31 @@ class KeySystem:
         custom_cooldown: Optional[float] = None,
         error: Any = "",
     ) -> None:
-        exc = error if isinstance(error, Exception) else RuntimeError(str(error or "request_failed"))
-        slot.record_failure(exc, logger=self.logger)
+        pool = self.pools.get(slot.provider)
+        cd = custom_cooldown if custom_cooldown is not None else (pool.cooldown_seconds if pool else None)
+        slot.record_failure(
+            exc_or_msg=error or "request_failed",
+            is_quota_or_auth=is_quota_or_auth,
+            custom_cooldown=cd,
+            log_ref=self.logger,
+        )
+
+    def iter_candidate_keys(self, preferred_providers: Optional[List[str]] = None) -> List[KeySlot]:
+        order = [p.lower().strip() for p in (preferred_providers or self.failover_order)]
+        candidates: List[KeySlot] = []
+        now = time.time()
+
+        for prov_name in order:
+            pool = self.pools.get(prov_name)
+            if not pool or not pool.enabled or not pool.slots:
+                continue
+            total = len(pool.slots)
+            for offset in range(total):
+                idx = (pool.cursor + offset) % total
+                slot = pool.slots[idx]
+                if slot.is_available(now):
+                    candidates.append(slot)
+        return candidates
 
     def execute_with_failover(
         self,
@@ -420,7 +473,7 @@ class KeySystem:
         min_gap_seconds: float = 0.35,
         fallback_fn: Optional[Callable[[], Any]] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
-        order = preferred_providers or self.failover_order
+        order = [p.lower().strip() for p in (preferred_providers or self.failover_order)]
         attempts: List[Dict[str, Any]] = []
         last_error: Optional[str] = None
         last_call_ts = 0.0
@@ -428,9 +481,8 @@ class KeySystem:
         for provider in order:
             if len(attempts) >= max_total_attempts:
                 break
-
-            slots = self.get_ordered_slots(provider)
-            if not slots:
+            pool = self.pools.get(provider)
+            if not pool or not pool.enabled or not pool.slots:
                 continue
 
             models = (self.models_by_provider.get(provider) or DEFAULT_MODELS.get(provider) or [])[:max_models_per_provider]
@@ -438,19 +490,18 @@ class KeySystem:
                 models = ["default"]
 
             now = time.time()
-            usable_slots = [s for s in slots if s.is_available(now)]
+            usable_slots = [s for s in pool.slots if s.is_available(now)]
             if not usable_slots:
                 continue
 
             for slot in usable_slots:
                 if len(attempts) >= max_total_attempts:
                     break
-
+                slot.uses += 1
                 models_to_try = [models[0]]
                 for model in models_to_try:
                     if len(attempts) >= max_total_attempts:
                         break
-
                     elapsed = time.perf_counter() - last_call_ts
                     if last_call_ts > 0 and elapsed < min_gap_seconds:
                         time.sleep(min_gap_seconds - elapsed)
@@ -460,44 +511,36 @@ class KeySystem:
                         result = invoke_fn(provider, slot.secret, model)
                         last_call_ts = time.perf_counter()
                         latency_ms = (last_call_ts - t0) * 1000.0
-                        slot.record_success(latency_ms)
-                        meta = {
+                        slot.record_success(latency_ms=latency_ms)
+                        return result, {
                             "provider": provider,
                             "key_label": slot.label,
-                            "masked_key": slot.masked,
                             "model": model,
                             "latency_ms": round(latency_ms, 1),
                             "used_fallback": False,
                             "attempts_count": len(attempts) + 1,
                         }
-                        return result, meta
                     except Exception as exc:
                         last_call_ts = time.perf_counter()
                         latency_ms = (last_call_ts - t0) * 1000.0
                         last_error = str(exc)
-                        category, _, is_quota_auth = slot.classify_error(exc)
-                        cooldown_sec, _ = slot.record_failure(exc, logger=self.logger)
+                        category, _, is_qa = slot.classify_error_text(last_error)
+                        cd_sec, _ = slot.record_failure(exc, log_ref=self.logger)
                         attempts.append(
                             {
                                 "provider": provider,
                                 "key_label": slot.label,
-                                "masked_key": slot.masked,
                                 "model": model,
                                 "category": category,
-                                "latency_ms": round(latency_ms, 1),
-                                "cooldown_sec": cooldown_sec,
-                                "quota_or_auth": is_quota_auth,
-                                "error": str(exc)[:200],
+                                "cooldown_sec": cd_sec,
+                                "quota_or_auth": is_qa,
+                                "error": last_error[:200],
                             }
                         )
                         if category == "model_not_found" and len(models) > 1 and models[1] not in models_to_try:
                             models_to_try.append(models[1])
 
         if fallback_fn is not None:
-            if self.logger:
-                self.logger.warning(
-                    f"LLM attempts stopped ({len(attempts)}/{max_total_attempts}, last_error={last_error}). Using fallback."
-                )
             fb_result = fallback_fn()
             return fb_result, {
                 "used_fallback": True,
@@ -508,20 +551,28 @@ class KeySystem:
 
         raise RuntimeError(f"All configured LLM providers and keys failed. Last error: {last_error}")
 
-    def get_problematic_keys(self) -> List[Dict[str, Any]]:
-        issues: List[Dict[str, Any]] = []
-        for slots in self.slots_by_provider.values():
-            for s in slots:
-                if s.failure_count > 0 or not s.is_available():
-                    issues.append(s.to_report_dict())
-        return issues
+    def summary(self) -> Dict[str, Any]:
+        now = time.time()
+        out: Dict[str, Any] = {}
+        for name, pool in self.pools.items():
+            available = sum(1 for s in pool.slots if s.is_available(now))
+            out[name] = {
+                "enabled": pool.enabled,
+                "env_var": pool.env_var,
+                "total_keys": len(pool.slots),
+                "available_keys": available,
+                "models_count": len(self.models_by_provider.get(name) or []),
+            }
+        return out
 
     def build_status_report(self) -> Tuple[Dict[str, Any], str]:
         generated_at = datetime.now(timezone.utc).isoformat()
         all_slots: List[Dict[str, Any]] = []
-        for provider in self.failover_order + [p for p in self.slots_by_provider if p not in self.failover_order]:
-            for slot in self.slots_by_provider.get(provider) or []:
-                all_slots.append(slot.to_report_dict())
+        for prov in self.failover_order + [p for p in self.pools if p not in self.failover_order]:
+            pool = self.pools.get(prov)
+            if pool:
+                for slot in pool.slots:
+                    all_slots.append(slot.to_report_dict())
 
         problematic = [item for item in all_slots if item["status"] == "cooldown" or item["failure_count"] > 0]
         healthy_count = sum(1 for item in all_slots if item["available_now"])
@@ -543,23 +594,14 @@ class KeySystem:
             "",
             "## Problematic / Cooldown Keys (Action Needed)",
         ]
-
         if not problematic:
             lines.append("- No failing or cooling keys detected.")
         else:
             for item in problematic:
                 lines.append(
-                    f"- **{item['label']}** (`{item['masked_key']}`) | Status: `{item['status']}` "
-                    f"| Cooldown: `{item['cooldown_remaining_sec']}s` | Category: `{item['last_error_category']}` "
-                    f"| Reason: {item['last_error_reason'] or 'N/A'}"
+                    f"- **{item['label']}** | Status: `{item['status']}` | Cooldown: `{item['cooldown_remaining_sec']}s` "
+                    f"| Category: `{item['last_error_category']}` | Reason: {item['last_error_reason'] or 'N/A'}"
                 )
-
-        lines.extend(["", "## All Configured Keys (Masked)"])
-        for item in all_slots:
-            lines.append(
-                f"- `{item['label']}` (`{item['masked_key']}`) -> `{item['status']}` "
-                f"(score: {item['health_score']}, ok: {item['success_count']}, fail: {item['failure_count']})"
-            )
 
         lines.extend(["", "## Discovered Active Models"])
         for prov, m_list in self.models_by_provider.items():
@@ -585,59 +627,53 @@ class KeySystem:
     ) -> Optional[str]:
         if not drive_service or not root_folder_id:
             return None
-
         try:
             from googleapiclient.http import MediaFileUpload
 
             json_path, md_path = self.write_local_reports()
-
             safe_name = report_folder_name.replace("'", "\\'")
             query = (
                 f"name = '{safe_name}' and '{root_folder_id}' in parents "
                 f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
             )
-            res = drive_service.files().list(
-                q=query,
-                spaces="drive",
-                fields="files(id, name)",
-                pageSize=10,
-            ).execute()
-            folders = res.get("files") or []
+            folders = drive_service.files().list(
+                q=query, spaces="drive", fields="files(id, name)", pageSize=10
+            ).execute().get("files") or []
+
             if folders:
                 report_folder_id = folders[0]["id"]
             else:
-                meta = {
-                    "name": report_folder_name,
-                    "mimeType": "application/vnd.google-apps.folder",
-                    "parents": [root_folder_id],
-                }
-                created = drive_service.files().create(body=meta, fields="id").execute()
+                created = drive_service.files().create(
+                    body={
+                        "name": report_folder_name,
+                        "mimeType": "application/vnd.google-apps.folder",
+                        "parents": [root_folder_id],
+                    },
+                    fields="id",
+                ).execute()
                 report_folder_id = created["id"]
 
             for local_file, mime_type in [(json_path, "application/json"), (md_path, "text/markdown")]:
                 safe_fname = local_file.name.replace("'", "\\'")
-                f_query = (
-                    f"name = '{safe_fname}' and '{report_folder_id}' in parents and trashed = false"
-                )
-                existing_files = drive_service.files().list(
-                    q=f_query,
-                    spaces="drive",
-                    fields="files(id, name)",
-                    pageSize=10,
+                f_query = f"name = '{safe_fname}' and '{report_folder_id}' in parents and trashed = false"
+                existing = drive_service.files().list(
+                    q=f_query, spaces="drive", fields="files(id, name)", pageSize=10
                 ).execute().get("files") or []
 
                 media = MediaFileUpload(str(local_file), mimetype=mime_type, resumable=False)
-                if existing_files:
-                    file_id = existing_files[0]["id"]
-                    drive_service.files().update(fileId=file_id, media_body=media).execute()
+                if existing:
+                    drive_service.files().update(fileId=existing[0]["id"], media_body=media).execute()
                 else:
                     file_meta = {"name": local_file.name, "parents": [report_folder_id]}
-                    drive_service.files().create(body=file_meta, media_body=media, fields="id").execute()
+                    drive_service.files().create(
+                        body=file_meta,
+                        media_body=media,
+                        fields="id",
+                    ).execute()
 
             return report_folder_id
         except Exception as exc:
-            if self.logger:
-                self.logger.warning(f"Failed to sync key health report to Drive: {exc}")
+            self.logger.warning("Failed to sync key health report to Drive: %s", exc)
             return None
 
 
