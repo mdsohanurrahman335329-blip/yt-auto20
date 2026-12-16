@@ -34,6 +34,13 @@ DEFAULT_MODELS: Dict[str, List[str]] = {
 }
 
 
+def _is_transient_pipe_err(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionError, TimeoutError)):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("broken pipe", "errno 32", "connection reset", "connection aborted", "timed out", "timeout"))
+
+
 def mask_secret(key: str) -> str:
     """Return a safe masked preview of an API key (never exposes full key)."""
     if not key:
@@ -66,12 +73,17 @@ def _http_get_json(url: str, headers: Optional[Dict[str, str]] = None, timeout: 
     if headers:
         req_headers.update(headers)
     req = urllib.request.Request(url, headers=req_headers, method="GET")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            body = resp.read().decode("utf-8", errors="replace")
-            return json.loads(body)
-    except Exception:
-        return None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = resp.read().decode("utf-8", errors="replace")
+                return json.loads(body)
+        except BaseException as exc:
+            if _is_transient_pipe_err(exc) and attempt == 0:
+                time.sleep(0.4)
+                continue
+            return None
+    return None
 
 
 def discover_live_models(
@@ -269,7 +281,7 @@ class KeySlot:
             return "quota_or_rate_limit", msg[:240] or "Quota or rate limit exceeded", True
         if any(tok in low for tok in ["404", "not_found", "model is not found", "does not exist"]):
             return "model_not_found", msg[:240] or "Model not found or deprecated", False
-        if any(tok in low for tok in ["timeout", "timed out", "connection", "503", "502", "500", "unavailable"]):
+        if any(tok in low for tok in ["timeout", "timed out", "connection", "broken pipe", "errno 32", "503", "502", "500", "unavailable"]):
             return "transient_network_or_5xx", msg[:240] or "Transient network or server error", False
         return "other_error", msg[:240] or "Unknown error", False
 
@@ -560,9 +572,8 @@ class KeySystem:
                             "used_fallback": False,
                             "attempts_count": len(attempts) + 1,
                         }
-                    except Exception as exc:
+                    except BaseException as exc:
                         last_call_ts = time.perf_counter()
-                        latency_ms = (last_call_ts - t0) * 1000.0
                         last_error = str(exc)
                         category, _, is_qa = slot.classify_error_text(last_error)
                         cd_sec, _ = slot.record_failure(exc, log_ref=self.logger)
@@ -662,6 +673,21 @@ class KeySystem:
             self.logger.warning("Failed writing local key reports: %s", exc)
         return json_path, md_path
 
+    def _drive_exec_with_retry(self, req_obj: Any, retries: int = 3) -> Any:
+        last_exc: Optional[BaseException] = None
+        for attempt in range(retries):
+            try:
+                return req_obj.execute()
+            except BaseException as exc:
+                last_exc = exc
+                if _is_transient_pipe_err(exc) and attempt < retries - 1:
+                    time.sleep(0.5 * (attempt + 1))
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        return None
+
     def sync_to_drive(
         self,
         drive_service: Any,
@@ -679,43 +705,59 @@ class KeySystem:
                 f"name = '{safe_name}' and '{root_folder_id}' in parents "
                 f"and mimeType = 'application/vnd.google-apps.folder' and trashed = false"
             )
-            folders = drive_service.files().list(
-                q=query, spaces="drive", fields="files(id, name)", pageSize=10
-            ).execute().get("files") or []
+            folders = (
+                self._drive_exec_with_retry(
+                    drive_service.files().list(
+                        q=query, spaces="drive", fields="files(id, name)", pageSize=10
+                    )
+                ).get("files")
+                or []
+            )
 
             if folders:
                 report_folder_id = folders[0]["id"]
             else:
-                created = drive_service.files().create(
-                    body={
-                        "name": report_folder_name,
-                        "mimeType": "application/vnd.google-apps.folder",
-                        "parents": [root_folder_id],
-                    },
-                    fields="id",
-                ).execute()
+                created = self._drive_exec_with_retry(
+                    drive_service.files().create(
+                        body={
+                            "name": report_folder_name,
+                            "mimeType": "application/vnd.google-apps.folder",
+                            "parents": [root_folder_id],
+                        },
+                        fields="id",
+                    )
+                )
                 report_folder_id = created["id"]
 
             for local_file, mime_type in [(json_path, "application/json"), (md_path, "text/markdown")]:
                 safe_fname = local_file.name.replace("'", "\\'")
                 f_query = f"name = '{safe_fname}' and '{report_folder_id}' in parents and trashed = false"
-                existing = drive_service.files().list(
-                    q=f_query, spaces="drive", fields="files(id, name)", pageSize=10
-                ).execute().get("files") or []
+                existing = (
+                    self._drive_exec_with_retry(
+                        drive_service.files().list(
+                            q=f_query, spaces="drive", fields="files(id, name)", pageSize=10
+                        )
+                    ).get("files")
+                    or []
+                )
 
-                media = MediaFileUpload(str(local_file), mimetype=mime_type, resumable=False)
+                media = MediaFileUpload(str(local_file), mimetype=mime_type, resumable=True)
                 if existing:
-                    drive_service.files().update(fileId=existing[0]["id"], media_body=media).execute()
+                    self._drive_exec_with_retry(
+                        drive_service.files().update(fileId=existing[0]["id"], media_body=media)
+                    )
                 else:
                     file_meta = {"name": local_file.name, "parents": [report_folder_id]}
-                    drive_service.files().create(
-                        body=file_meta,
-                        media_body=media,
-                        fields="id",
-                    ).execute()
+                    self._drive_exec_with_retry(
+                        drive_service.files().create(
+                            body=file_meta,
+                            media_body=media,
+                            fields="id",
+                        )
+                    )
 
             return report_folder_id
-        except Exception as exc:
+        except BaseException as exc:
             self.logger.warning("Failed to sync key health report to Drive: %s", exc)
             return None
 
