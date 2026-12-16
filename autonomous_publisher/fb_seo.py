@@ -13,6 +13,14 @@ def _clean_text(value: Any) -> str:
     return txt
 
 
+def _clean_hashtag(raw_tag: Any) -> str:
+    s = _clean_text(raw_tag).lstrip("#")
+    s = re.sub(r"[^A-Za-z0-9_]+", "", s)
+    if not s or len(s) < 2:
+        return ""
+    return f"#{s}"
+
+
 def _extract_json(raw: str) -> Optional[Dict[str, Any]]:
     if not raw:
         return None
@@ -38,8 +46,10 @@ def _build_fb_hashtags(topic: str, is_reel: bool) -> List[str]:
     stop = {"with", "from", "into", "what", "when", "where", "why", "how", "this", "that", "your"}
     picked: List[str] = []
     for w in words:
-        if w not in stop and f"#{w.capitalize()}" not in picked:
-            picked.append(f"#{w.capitalize()}")
+        if w not in stop:
+            tag = _clean_hashtag(w.capitalize())
+            if tag and tag not in picked:
+                picked.append(tag)
         if len(picked) >= 2:
             break
 
@@ -69,10 +79,11 @@ def generate_facebook_metadata(
     clean_topic = _clean_text(topic) or "Hidden Real-World Mystery"
     p_dict = plan if isinstance(plan, dict) else {}
     scenes = p_dict.get("scenes") if isinstance(p_dict.get("scenes"), list) else []
+    plan_hook = _clean_text(p_dict.get("hook"))
 
     if is_reel:
         title = clean_topic[:85]
-        opener = f"Wait until you see what happens inside {clean_topic}."
+        opener = plan_hook[:160] if len(plan_hook) >= 15 else f"Wait until you see what happens inside {clean_topic}."
         story_line = "Every detail shifts the picture faster than most people expect."
         discussion_q = "Would you have spotted this earlier? Drop your thoughts below."
     else:
@@ -83,7 +94,11 @@ def generate_facebook_metadata(
         else:
             title = f"Inside {clean_topic}: What Most People Miss"
         title = title[:95]
-        opener = f"Look closely at {clean_topic}—there is more going on beneath the surface than it seems."
+        opener = (
+            plan_hook[:180]
+            if len(plan_hook) >= 15
+            else f"Look closely at {clean_topic}—there is more going on beneath the surface than it seems."
+        )
         story_line = (
             f"We break down {clean_topic} step by step with clear visuals so you can see how the "
             f"key forces connect."
@@ -107,7 +122,7 @@ def generate_facebook_metadata(
         f"{story_line}\n\n"
         f"{discussion_q}\n\n"
         f"{' '.join(hashtags)}"
-    ).strip()[:2200]
+    ).strip()[:1950]
 
     if llm_client is not None and hasattr(llm_client, "generate_text"):
         try:
@@ -132,12 +147,8 @@ def generate_facebook_metadata(
                 ai_open = _clean_text(parsed.get("opener"))
                 ai_story = _clean_text(parsed.get("story_line"))
                 ai_q = _clean_text(parsed.get("discussion_question"))
-                ai_hash = parsed.get("hashtags") if isinstance(parsed.get("hashtags"), list) else []
-                ai_hash = [
-                    (h if str(h).startswith("#") else f"#{_clean_text(h).replace(' ', '')}")
-                    for h in ai_hash
-                    if _clean_text(h)
-                ][:5]
+                raw_hash = parsed.get("hashtags") if isinstance(parsed.get("hashtags"), list) else []
+                ai_hash = [h for h in (_clean_hashtag(x) for x in raw_hash) if h][:5]
 
                 f_title = ai_title if len(ai_title) >= 6 else title
                 f_open = ai_open if len(ai_open) >= 10 else opener
@@ -152,7 +163,7 @@ def generate_facebook_metadata(
                     f"{f_story}\n\n"
                     f"{f_q}\n\n"
                     f"{' '.join(f_hash)}"
-                ).strip()[:2200]
+                ).strip()[:1950]
 
                 return {
                     "platform": "facebook",
