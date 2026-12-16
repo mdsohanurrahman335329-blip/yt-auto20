@@ -15,6 +15,16 @@ from src.llm_client import LLMClient
 from src.renderer import DocumentaryRenderer
 from src.reserve_manager import ReserveManager
 
+try:
+    from src.common import record_video as _record_common_video
+except Exception:
+    _record_common_video = None
+
+try:
+    from src.topic import choose_topic as _choose_smart_topic
+except Exception:
+    _choose_smart_topic = None
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -22,12 +32,29 @@ logging.basicConfig(
 logger = logging.getLogger("yt_auto20")
 
 
-def _select_topic(config: Dict[str, Any], drive: DriveManager, explicit_topic: Optional[str]) -> str:
+def _select_topic(
+    config: Dict[str, Any],
+    drive: DriveManager,
+    explicit_topic: Optional[str],
+    extra_used: Optional[List[str]] = None,
+) -> str:
     if explicit_topic and explicit_topic.strip():
         return explicit_topic.strip()
 
     history = drive.read_json_state("history", default={"used_topics": [], "runs": []})
-    used_set = {str(t).strip().lower() for t in history.get("used_topics", []) if str(t).strip()}
+    history_used = [str(t).strip() for t in (history.get("used_topics") or []) if str(t).strip()]
+    blocked_list = history_used + [str(t).strip() for t in (extra_used or []) if str(t).strip()]
+    used_set = {t.lower() for t in blocked_list}
+
+    if callable(_choose_smart_topic):
+        try:
+            picked = _choose_smart_topic(allow_builtin_fallback=True)
+            if isinstance(picked, dict):
+                candidate_topic = str(picked.get("topic") or "").strip()
+                if candidate_topic and candidate_topic.lower() not in used_set:
+                    return candidate_topic
+        except Exception as exc:
+            logger.warning("Smart topic selector fallback to local pool: %s", exc)
 
     default_topics: List[str] = [
         "How Compound Interest Scales Over Decades",
@@ -36,6 +63,8 @@ def _select_topic(config: Dict[str, Any], drive: DriveManager, explicit_topic: O
         "The Physics of Lift and Wing Geometry",
         "How Subsea Cables Carry Global Internet Traffic",
         "Why Small Percentage Shifts Create Massive Gaps",
+        "How Deep-Sea Hydrothermal Vents Sustained Early Life",
+        "Why Orbital Mechanics Makes Lagrange Points Valuable",
     ]
 
     for candidate in default_topics:
@@ -69,6 +98,16 @@ def _record_history(
     history["used_topics"] = used_topics
     history["runs"] = runs[-100:]
     drive.write_json_state("history", history)
+
+    if status == "completed" and callable(_record_common_video):
+        try:
+            _record_common_video(
+                topic=topic,
+                video_path=str(details.get("output_video") or ""),
+                duration_seconds=float(details.get("duration_seconds") or 0.0),
+            )
+        except Exception as exc:
+            logger.warning("Could not record video in common ledger: %s", exc)
 
 
 def _sync_key_reports_to_drive(
@@ -227,7 +266,7 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
 
     def _reserve_generator() -> Optional[Dict[str, Any]]:
         res_stem = f"reserve_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
-        res_topic = _select_topic(config, drive, None)
+        res_topic = _select_topic(config, drive, None, extra_used=[chosen_topic])
         return _build_single_episode(res_topic, res_stem)
 
     try:
