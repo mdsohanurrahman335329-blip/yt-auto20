@@ -138,7 +138,7 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
     if deleted_files:
         logger.info("Cleaned up %d expired output files: %s", len(deleted_files), deleted_files)
 
-    key_system = KeySystem(config, work_dir=work_dir, custom_logger=logger)
+    key_system = KeySystem(config, work_dir=work_dir, logger=logger)
     llm = LLMClient(config, key_manager=key_system)
     footage = FootageFetcher(config)
     renderer = DocumentaryRenderer(config, footage=footage)
