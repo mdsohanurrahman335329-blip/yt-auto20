@@ -1,496 +1,326 @@
+"""Multi-source stock footage & image fetcher with smart query fallback and media deduplication."""
+
 from __future__ import annotations
 
 import hashlib
-import json
 import logging
 import os
 import re
-import urllib.parse
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
+from urllib.parse import quote
 
-logger = logging.getLogger(__name__)
+try:
+    import requests
+except Exception:
+    requests = None  # type: ignore
 
+logger = logging.getLogger("yt_auto20.footage")
 
-@dataclass
-class FootageItem:
-    source: str
-    media_type: str  # "video" or "image"
-    title: str
-    url: str
-    width: int = 0
-    height: int = 0
-    duration: float = 0.0
-    license_info: str = "free_or_public_domain"
-    local_path: Optional[str] = None
+BROAD_FALLBACK_QUERIES: List[str] = [
+    "ocean waves underwater",
+    "earth landscape aerial view",
+    "science laboratory research",
+    "modern engineering architecture",
+    "historical monument ruins",
+    "wildlife nature habitat",
+]
 
 
 class FootageFetcher:
-    """
-    Searches configured free footage/image sources concurrently with smart
-    query fallback, media validation, and local caching.
-    """
+    """Fetches landscape images and videos across free sources without repeating used media."""
 
     def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
-        cfg = config or {}
-        footage_cfg = cfg.get("footage", {}) or {}
+        self.config: Dict[str, Any] = config or {}
+        f_cfg = self.config.get("footage") if isinstance(self.config.get("footage"), dict) else {}
+        p_cfg = self.config.get("project") if isinstance(self.config.get("project"), dict) else {}
 
-        self.min_width: int = int(footage_cfg.get("min_width", 1280))
-        self.min_height: int = int(footage_cfg.get("min_height", 720))
-        self.per_source_limit: int = int(footage_cfg.get("per_source_limit", 5))
-        self.timeout_sec: int = int(footage_cfg.get("timeout_seconds", 20))
-        self.prefer_landscape: bool = bool(footage_cfg.get("prefer_landscape", True))
-        self.search_all_first_match: bool = bool(
-            footage_cfg.get("search_all_sources_first_match", True)
-        )
-
-        work_dir = (cfg.get("project", {}) or {}).get("work_dir", "/tmp/docu_work")
-        self.cache_dir = Path(work_dir) / "footage_cache"
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
-        self.index_path = self.cache_dir / "cache_index.json"
-        self.cache_index: Dict[str, Any] = self._load_cache_index()
-
-        self.pexels_key = os.getenv("PEXELS_API_KEY", "").strip()
-        self.pixabay_key = os.getenv("PIXABAY_API_KEY", "").strip()
-
-        configured_order = footage_cfg.get(
-            "sources",
-            ["pexels", "pixabay", "nasa", "wikimedia", "internet_archive"],
-        )
-
-        self._adapters: Dict[str, Callable[[str, str], List[FootageItem]]] = {
-            "pexels": self._search_pexels,
-            "pixabay": self._search_pixabay,
-            "nasa": self._search_nasa,
-            "wikimedia": self._search_wikimedia,
-            "internet_archive": self._search_internet_archive,
-        }
-        self.source_order: List[str] = [
-            s for s in configured_order if s in self._adapters
+        self.min_width = int(f_cfg.get("min_width") or 1280)
+        self.min_height = int(f_cfg.get("min_height") or 720)
+        self.per_source_limit = int(f_cfg.get("per_source_limit") or 5)
+        self.timeout_seconds = int(f_cfg.get("timeout_seconds") or 20)
+        self.prefer_landscape = bool(f_cfg.get("prefer_landscape", True))
+        self.search_all_sources_first_match = bool(f_cfg.get("search_all_sources_first_match", True))
+        self.sources: List[str] = [
+            str(s).strip().lower()
+            for s in (f_cfg.get("sources") or ["pexels", "pixabay", "nasa", "wikimedia", "internet_archive"])
+            if str(s).strip()
         ]
 
-    def register_source(
-        self,
-        name: str,
-        handler: Callable[[str, str], List[FootageItem]],
-        position: Optional[int] = None,
-    ) -> None:
-        """Register any additional free footage provider dynamically."""
-        self._adapters[name] = handler
-        if name not in self.source_order:
-            if position is None:
-                self.source_order.append(name)
-            else:
-                self.source_order.insert(max(0, position), name)
-
-    def _load_cache_index(self) -> Dict[str, Any]:
-        if self.index_path.exists():
-            try:
-                return json.loads(self.index_path.read_text(encoding="utf-8"))
-            except Exception:
-                return {}
-        return {}
-
-    def _save_cache_index(self) -> None:
-        self.index_path.write_text(
-            json.dumps(self.cache_index, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
-    def _http_get_json(
-        self, url: str, headers: Optional[Dict[str, str]] = None
-    ) -> Optional[Dict[str, Any]]:
-        req_headers = {
-            "User-Agent": "YTAuto20DocuBot/1.3 (Educational Documentary Pipeline)",
-            "Accept": "application/json",
-        }
-        if headers:
-            req_headers.update(headers)
-
-        req = urllib.request.Request(url, headers=req_headers, method="GET")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw)
-        except Exception as exc:
-            logger.warning("HTTP JSON request failed (%s): %s", url, exc)
-            return None
-
-    def _is_acceptable(self, item: FootageItem) -> bool:
-        if not item.url:
-            return False
-        if item.width > 0 and item.height > 0:
-            if item.width < self.min_width or item.height < self.min_height:
-                return False
-            if self.prefer_landscape and item.width < item.height:
-                return False
-        if item.media_type == "video" and item.duration > 0 and item.duration < 2.0:
-            return False
-        return True
+        work_dir = Path(str(p_cfg.get("work_dir") or "/tmp/docu_work"))
+        self.cache_dir = work_dir / "footage_cache"
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.used_urls: Set[str] = set()
+        self.used_paths: Set[str] = set()
 
     @staticmethod
-    def _simplify_query(query: str) -> str:
-        stop_words = {
-            "high", "resolution", "3d", "render", "rendering", "parallax", "montage",
-            "visual", "visualization", "scene", "clip", "footage", "video", "image",
-            "adjustable", "sliders", "with", "and", "the", "of", "in", "for", "on", "to",
-        }
-        tokens = [
-            w for w in re.findall(r"[a-zA-Z0-9]+", (query or "").lower())
-            if w not in stop_words and len(w) > 2
-        ]
-        if not tokens:
-            return " ".join((query or "").split()[:4]).strip()
-        return " ".join(tokens[:4])
-
-    def search_all(self, query: str, media_type: str = "video") -> List[FootageItem]:
-        """Search all configured free sources simultaneously."""
-        clean_query = query.strip()
-        if not clean_query or not self.source_order:
-            return []
-
-        all_items: List[FootageItem] = []
-        max_workers = max(1, len(self.source_order))
-
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            future_to_source = {
-                pool.submit(self._adapters[src], clean_query, media_type): src
-                for src in self.source_order
-                if src in self._adapters
-            }
-            for future in as_completed(future_to_source):
-                src = future_to_source[future]
-                try:
-                    found = future.result()
-                    valid = [item for item in found if self._is_acceptable(item)]
-                    logger.info(
-                        "Source '%s' returned %d valid %s items for '%s'",
-                        src,
-                        len(valid),
-                        media_type,
-                        clean_query,
-                    )
-                    all_items.extend(valid)
-                except Exception as exc:
-                    logger.warning("Source '%s' failed for '%s': %s", src, clean_query, exc)
-
-        # Prefer longer clips for video so multi-second documentary scenes feel smooth
-        if media_type == "video" and all_items:
-            all_items.sort(key=lambda x: (-float(x.duration or 0.0), -(x.width * x.height)))
-
-        return all_items
-
-    def download(self, item: FootageItem) -> Optional[FootageItem]:
-        """Download media item to local cache if not already cached."""
-        if not item.url:
-            return None
-
-        cache_key = hashlib.sha256(f"{item.source}:{item.url}".encode("utf-8")).hexdigest()[:16]
-        cached_entry = self.cache_index.get(cache_key)
-        min_bytes = 25000 if item.media_type == "video" else 4000
-
-        if cached_entry:
-            cached_path = Path(cached_entry.get("local_path", ""))
-            if cached_path.exists() and cached_path.stat().st_size >= min_bytes:
-                item.local_path = str(cached_path)
-                return item
-
-        ext = ".mp4" if item.media_type == "video" else ".jpg"
-        lower_url = item.url.lower().split("?")[0]
-        for candidate_ext in (".mp4", ".webm", ".mov", ".jpg", ".jpeg", ".png", ".webp"):
-            if lower_url.endswith(candidate_ext):
-                ext = candidate_ext
-                break
-
-        dest_path = self.cache_dir / f"{item.source}_{cache_key}{ext}"
-        req = urllib.request.Request(
-            item.url,
-            headers={"User-Agent": "YTAuto20DocuBot/1.3 (Educational Documentary Pipeline)"},
-            method="GET",
+    def sanitize_query(query: str) -> str:
+        text = re.sub(
+            r"\b(3d|2\.5d|model|rotation|rotates|rotating|animation|animated|cgi|render|rendering|cross section)\b",
+            " ",
+            str(query or ""),
+            flags=re.IGNORECASE,
         )
+        text = re.sub(r"[^a-zA-Z0-9\s-]", " ", text)
+        cleaned = " ".join(text.split()).strip()
+        return cleaned or "documentary landscape nature"
+
+    def _build_query_candidates(
+        self,
+        query: str,
+        fallback_queries: Optional[List[str]] = None,
+    ) -> List[str]:
+        candidates: List[str] = []
+        seen: Set[str] = set()
+
+        def _add(q: str) -> None:
+            sq = self.sanitize_query(q)
+            key = sq.lower()
+            if sq and key not in seen:
+                seen.add(key)
+                candidates.append(sq)
+
+        _add(query)
+        words = self.sanitize_query(query).split()
+        if len(words) > 3:
+            _add(" ".join(words[:3]))
+            _add(" ".join(words[-3:]))
+
+        for fb in fallback_queries or []:
+            _add(str(fb))
+
+        for bf in BROAD_FALLBACK_QUERIES:
+            _add(bf)
+
+        return candidates
+
+    def _download_media(self, url: str, ext: str, label: str) -> Optional[str]:
+        if not url or url in self.used_urls or requests is None:
+            return None
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+        safe_ext = ext if ext.startswith(".") else f".{ext}"
+        out_path = self.cache_dir / f"{label}_{digest}{safe_ext}"
+        if out_path.exists() and out_path.stat().st_size > 1024:
+            self.used_urls.add(url)
+            self.used_paths.add(str(out_path))
+            return str(out_path)
+
         try:
-            with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 35)) as resp:
-                data = resp.read()
-                if not data or len(data) < min_bytes:
-                    return None
-                # Guard against HTML error pages saved as media
-                head_snip = data[:256].lstrip().lower()
-                if head_snip.startswith(b"<!doctype html") or head_snip.startswith(b"<html"):
-                    return None
-                dest_path.write_bytes(data)
-
-            item.local_path = str(dest_path)
-            self.cache_index[cache_key] = {
-                "source": item.source,
-                "url": item.url,
-                "local_path": str(dest_path),
-            }
-            self._save_cache_index()
-            return item
+            resp = requests.get(
+                url,
+                timeout=self.timeout_seconds,
+                headers={"User-Agent": "yt-auto20-documentary-bot/1.0"},
+                stream=True,
+            )
+            if resp.status_code != 200:
+                return None
+            total_bytes = 0
+            with open(out_path, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if chunk:
+                        f.write(chunk)
+                        total_bytes += len(chunk)
+                        if total_bytes > 80 * 1024 * 1024:
+                            break
+            if total_bytes < 1024:
+                out_path.unlink(missing_ok=True)
+                return None
+            self.used_urls.add(url)
+            self.used_paths.add(str(out_path))
+            return str(out_path)
         except Exception as exc:
-            logger.warning("Download failed for %s: %s", item.url, exc)
-            if dest_path.exists():
-                try:
-                    dest_path.unlink()
-                except Exception:
-                    pass
+            logger.debug("Download failed for %s (%s): %s", url, label, exc)
+            out_path.unlink(missing_ok=True)
             return None
 
-    def fetch_first_match(self, query: str, media_type: str = "video") -> Optional[FootageItem]:
-        """
-        Search all sources at once and download/return the first usable match
-        that succeeds; if initial query yields nothing, retry with simplified keywords.
-        """
-        queries_to_try = [query.strip()]
-        simplified = self._simplify_query(query)
-        if simplified and simplified.lower() != query.strip().lower():
-            queries_to_try.append(simplified)
-
-        for q in queries_to_try:
-            candidates = self.search_all(query=q, media_type=media_type)
-            for item in candidates:
-                downloaded = self.download(item)
-                if downloaded and downloaded.local_path:
-                    logger.info(
-                        "First match placed from '%s': %s",
-                        downloaded.source,
-                        downloaded.local_path,
-                    )
-                    return downloaded
-        return None
-
-    # --- Free Source Adapters ---
-
-    def _search_pexels(self, query: str, media_type: str) -> List[FootageItem]:
-        if not self.pexels_key:
+    def _search_pexels(self, query: str, media_type: str) -> List[tuple[str, str]]:
+        api_key = (os.environ.get("PEXELS_API_KEY") or os.environ.get("PIXELS_API_KEY") or "").strip()
+        if not api_key or requests is None:
             return []
-        q = urllib.parse.quote(query)
-        endpoint = (
-            f"https://api.pexels.com/videos/search?query={q}&per_page={self.per_source_limit}"
-            if media_type == "video"
-            else f"https://api.pexels.com/v1/search?query={q}&per_page={self.per_source_limit}"
-        )
-        data = self._http_get_json(endpoint, headers={"Authorization": self.pexels_key})
-        if not data:
-            return []
-
-        items: List[FootageItem] = []
-        if media_type == "video":
-            for vid in data.get("videos", []):
-                files = vid.get("video_files", [])
-                best = None
-                for vf in files:
-                    w = int(vf.get("width") or 0)
-                    h = int(vf.get("height") or 0)
-                    if w >= self.min_width and h >= self.min_height and vf.get("link"):
-                        best = vf
-                        break
-                if not best and files:
-                    best = files[0]
-                if best and best.get("link"):
-                    items.append(
-                        FootageItem(
-                            source="pexels",
-                            media_type="video",
-                            title=str(vid.get("id", "pexels_video")),
-                            url=best["link"],
-                            width=int(best.get("width") or vid.get("width") or 0),
-                            height=int(best.get("height") or vid.get("height") or 0),
-                            duration=float(vid.get("duration") or 0.0),
-                            license_info="Pexels License",
-                        )
-                    )
-        else:
-            for photo in data.get("photos", []):
-                src = photo.get("src", {})
-                url = src.get("large2x") or src.get("large") or src.get("original") or ""
-                if url:
-                    items.append(
-                        FootageItem(
-                            source="pexels",
-                            media_type="image",
-                            title=photo.get("alt") or str(photo.get("id", "pexels_photo")),
-                            url=url,
-                            width=int(photo.get("width") or 0),
-                            height=int(photo.get("height") or 0),
-                            license_info="Pexels License",
-                        )
-                    )
-        return items
-
-    def _search_pixabay(self, query: str, media_type: str) -> List[FootageItem]:
-        if not self.pixabay_key:
-            return []
-        q = urllib.parse.quote(query)
-        base = "https://pixabay.com/api/videos/" if media_type == "video" else "https://pixabay.com/api/"
-        url = f"{base}?key={self.pixabay_key}&q={q}&per_page={self.per_source_limit}"
-        data = self._http_get_json(url)
-        if not data:
-            return []
-
-        items: List[FootageItem] = []
-        for hit in data.get("hits", []):
+        try:
+            headers = {"Authorization": api_key}
             if media_type == "video":
-                vids = hit.get("videos", {})
-                chosen = vids.get("large") or vids.get("medium") or vids.get("small") or {}
-                if chosen.get("url"):
-                    items.append(
-                        FootageItem(
-                            source="pixabay",
-                            media_type="video",
-                            title=hit.get("tags") or str(hit.get("id", "pixabay_video")),
-                            url=chosen["url"],
-                            width=int(chosen.get("width") or 0),
-                            height=int(chosen.get("height") or 0),
-                            duration=float(hit.get("duration") or 0.0),
-                            license_info="Pixabay Content License",
-                        )
-                    )
-            else:
-                url_img = hit.get("largeImageURL") or hit.get("webformatURL") or ""
-                if url_img:
-                    items.append(
-                        FootageItem(
-                            source="pixabay",
-                            media_type="image",
-                            title=hit.get("tags") or str(hit.get("id", "pixabay_image")),
-                            url=url_img,
-                            width=int(hit.get("imageWidth") or 0),
-                            height=int(hit.get("imageHeight") or 0),
-                            license_info="Pixabay Content License",
-                        )
-                    )
-        return items
-
-    def _search_nasa(self, query: str, media_type: str) -> List[FootageItem]:
-        q = urllib.parse.quote(query)
-        nasa_type = "video" if media_type == "video" else "image"
-        url = f"https://images-api.nasa.gov/search?q={q}&media_type={nasa_type}"
-        data = self._http_get_json(url)
-        if not data:
-            return []
-
-        items: List[FootageItem] = []
-        collection_items = data.get("collection", {}).get("items", [])[: self.per_source_limit]
-        for entry in collection_items:
-            meta_list = entry.get("data", [])
-            meta = meta_list[0] if meta_list else {}
-            title = meta.get("title") or "NASA Media"
-            links = entry.get("links", [])
-            media_url = ""
-            for lk in links:
-                href = lk.get("href", "")
-                if media_type == "image" and href.lower().endswith((".jpg", ".jpeg", ".png")):
-                    media_url = href
-                    break
-                if media_type == "video" and href.lower().endswith(".mp4"):
-                    media_url = href
-                    break
-            if not media_url and media_type == "image" and links:
-                media_url = links[0].get("href", "")
-            if media_url:
-                items.append(
-                    FootageItem(
-                        source="nasa",
-                        media_type=media_type,
-                        title=title,
-                        url=media_url,
-                        license_info="NASA Public Domain / Guidelines",
-                    )
+                r = requests.get(
+                    f"https://api.pexels.com/videos/search?query={quote(query)}&per_page={self.per_source_limit}&orientation=landscape",
+                    headers=headers,
+                    timeout=self.timeout_seconds,
                 )
-        return items
-
-    def _search_wikimedia(self, query: str, media_type: str) -> List[FootageItem]:
-        q = urllib.parse.quote(query)
-        url = (
-            "https://commons.wikimedia.org/w/api.php?"
-            f"action=query&generator=search&gsrnamespace=6&gsrsearch={q}"
-            f"&gsrlimit={self.per_source_limit}&prop=imageinfo&iiprop=url|size|mime&format=json"
-        )
-        data = self._http_get_json(url)
-        if not data:
+                if r.status_code != 200:
+                    return []
+                results: List[tuple[str, str]] = []
+                for vid in (r.json().get("videos") or []):
+                    w = int(vid.get("width") or 0)
+                    h = int(vid.get("height") or 0)
+                    if self.prefer_landscape and w and h and w < h:
+                        continue
+                    files = vid.get("video_files") or []
+                    best_url = ""
+                    best_w = 0
+                    for vf in files:
+                        link = str(vf.get("link") or "")
+                        vw = int(vf.get("width") or 0)
+                        if link and vw >= best_w:
+                            best_w = vw
+                            best_url = link
+                    if best_url:
+                        results.append((best_url, ".mp4"))
+                return results
+            else:
+                r = requests.get(
+                    f"https://api.pexels.com/v1/search?query={quote(query)}&per_page={self.per_source_limit}&orientation=landscape",
+                    headers=headers,
+                    timeout=self.timeout_seconds,
+                )
+                if r.status_code != 200:
+                    return []
+                results = []
+                for ph in (r.json().get("photos") or []):
+                    w = int(ph.get("width") or 0)
+                    h = int(ph.get("height") or 0)
+                    if self.prefer_landscape and w and h and w < h:
+                        continue
+                    src = ph.get("src") or {}
+                    url = str(src.get("large2x") or src.get("large") or src.get("original") or "")
+                    if url:
+                        results.append((url, ".jpg"))
+                return results
+        except Exception:
             return []
 
-        pages = data.get("query", {}).get("pages", {})
-        items: List[FootageItem] = []
-        for _, page in pages.items():
-            title = page.get("title", "Wikimedia File")
-            for info in page.get("imageinfo", []):
-                mime = (info.get("mime") or "").lower()
-                file_url = info.get("url") or ""
-                if media_type == "video" and not mime.startswith("video/"):
-                    continue
-                if media_type == "image" and not mime.startswith("image/"):
-                    continue
-                if file_url:
-                    items.append(
-                        FootageItem(
-                            source="wikimedia",
-                            media_type=media_type,
-                            title=title,
-                            url=file_url,
-                            width=int(info.get("width") or 0),
-                            height=int(info.get("height") or 0),
-                            license_info="Wikimedia Commons (Verify per-file license)",
-                        )
-                    )
-        return items
-
-    def _search_internet_archive(self, query: str, media_type: str) -> List[FootageItem]:
-        q_term = urllib.parse.quote(query)
-        med = "movies" if media_type == "video" else "image"
-        url = (
-            "https://archive.org/advancedsearch.php?"
-            f"q={q_term}+AND+mediatype%3A{med}&fl[]=identifier&fl[]=title"
-            f"&rows={self.per_source_limit}&page=1&output=json"
-        )
-        data = self._http_get_json(url)
-        if not data:
+    def _search_pixabay(self, query: str, media_type: str) -> List[tuple[str, str]]:
+        api_key = (os.environ.get("PIXABAY_API_KEY") or "").strip()
+        if not api_key or requests is None:
+            return []
+        try:
+            if media_type == "video":
+                r = requests.get(
+                    f"https://pixabay.com/api/videos/?key={quote(api_key)}&q={quote(query)}&per_page={self.per_source_limit}",
+                    timeout=self.timeout_seconds,
+                )
+                if r.status_code != 200:
+                    return []
+                out: List[tuple[str, str]] = []
+                for hit in (r.json().get("hits") or []):
+                    vids = hit.get("videos") or {}
+                    for size_key in ("large", "medium", "small"):
+                        info = vids.get(size_key) or {}
+                        url = str(info.get("url") or "")
+                        w = int(info.get("width") or 0)
+                        h = int(info.get("height") or 0)
+                        if url and (not self.prefer_landscape or not w or not h or w >= h):
+                            out.append((url, ".mp4"))
+                            break
+                return out
+            else:
+                r = requests.get(
+                    f"https://pixabay.com/api/?key={quote(api_key)}&q={quote(query)}&image_type=photo&per_page={self.per_source_limit}",
+                    timeout=self.timeout_seconds,
+                )
+                if r.status_code != 200:
+                    return []
+                out = []
+                for hit in (r.json().get("hits") or []):
+                    w = int(hit.get("imageWidth") or 0)
+                    h = int(hit.get("imageHeight") or 0)
+                    if self.prefer_landscape and w and h and w < h:
+                        continue
+                    url = str(hit.get("largeImageURL") or hit.get("webformatURL") or "")
+                    if url:
+                        out.append((url, ".jpg"))
+                return out
+        except Exception:
             return []
 
-        docs = data.get("response", {}).get("docs", [])
-        items: List[FootageItem] = []
-        for doc in docs:
-            ident = doc.get("identifier")
-            if not ident:
-                continue
-            title = doc.get("title") or ident
-            meta_url = f"https://archive.org/metadata/{urllib.parse.quote(ident)}/files"
-            files_data = self._http_get_json(meta_url)
-            if not files_data:
-                continue
-            for f_info in files_data.get("result", []):
-                fname = f_info.get("name") or ""
-                lower_name = fname.lower()
-                if media_type == "video" and lower_name.endswith(".mp4"):
-                    direct_url = f"https://archive.org/download/{urllib.parse.quote(ident)}/{urllib.parse.quote(fname)}"
-                    items.append(
-                        FootageItem(
-                            source="internet_archive",
-                            media_type="video",
-                            title=title,
-                            url=direct_url,
-                            width=int(f_info.get("width") or 0),
-                            height=int(f_info.get("height") or 0),
-                            license_info="Internet Archive (Verify item license)",
-                        )
-                    )
-                    break
-                if media_type == "image" and lower_name.endswith((".jpg", ".jpeg", ".png")):
-                    direct_url = f"https://archive.org/download/{urllib.parse.quote(ident)}/{urllib.parse.quote(fname)}"
-                    items.append(
-                        FootageItem(
-                            source="internet_archive",
-                            media_type="image",
-                            title=title,
-                            url=direct_url,
-                            width=int(f_info.get("width") or 0),
-                            height=int(f_info.get("height") or 0),
-                            license_info="Internet Archive (Verify item license)",
-                        )
-                    )
-                    break
-        return items
+    def _search_nasa(self, query: str, media_type: str) -> List[tuple[str, str]]:
+        if requests is None:
+            return []
+        try:
+            m_type = "video" if media_type == "video" else "image"
+            r = requests.get(
+                f"https://images-api.nasa.gov/search?q={quote(query)}&media_type={m_type}",
+                timeout=self.timeout_seconds,
+            )
+            if r.status_code != 200:
+                return []
+            items = (((r.json().get("collection") or {}).get("items")) or [])[: self.per_source_limit]
+            out: List[tuple[str, str]] = []
+            for item in items:
+                links = item.get("links") or []
+                for lk in links:
+                    href = str(lk.get("href") or "")
+                    if href and href.lower().endswith((".jpg", ".jpeg", ".png")) and media_type == "image":
+                        out.append((href, ".jpg"))
+                        break
+            return out
+        except Exception:
+            return []
+
+    def _search_wikimedia(self, query: str, media_type: str) -> List[tuple[str, str]]:
+        if requests is None or media_type == "video":
+            return []
+        try:
+            r = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "format": "json",
+                    "generator": "search",
+                    "gsrnamespace": 6,
+                    "gsrsearch": query,
+                    "gsrlimit": self.per_source_limit,
+                    "prop": "imageinfo",
+                    "iiprop": "url|size",
+                },
+                headers={"User-Agent": "yt-auto20-documentary-bot/1.0"},
+                timeout=self.timeout_seconds,
+            )
+            if r.status_code != 200:
+                return []
+            pages = ((r.json().get("query") or {}).get("pages")) or {}
+            out: List[tuple[str, str]] = []
+            for page in pages.values():
+                if not isinstance(page, dict):
+                    continue
+                for info in (page.get("imageinfo") or []):
+                    url = str(info.get("url") or "")
+                    w = int(info.get("width") or 0)
+                    h = int(info.get("height") or 0)
+                    if self.prefer_landscape and w and h and w < h:
+                        continue
+                    if url.lower().endswith((".jpg", ".jpeg", ".png")):
+                        out.append((url, ".jpg"))
+                        break
+            return out
+        except Exception:
+            return []
+
+    def _search_source(self, source: str, query: str, media_type: str) -> List[tuple[str, str]]:
+        if source == "pexels":
+            return self._search_pexels(query, media_type)
+        if source == "pixabay":
+            return self._search_pixabay(query, media_type)
+        if source == "nasa":
+            return self._search_nasa(query, media_type)
+        if source == "wikimedia":
+            return self._search_wikimedia(query, media_type)
+        return []
+
+    def fetch_media(
+        self,
+        query: str,
+        media_type: str = "image",
+        fallback_queries: Optional[List[str]] = None,
+    ) -> Optional[str]:
+        """Fetch a local image or video path matching the query and its fallbacks."""
+        candidates = self._build_query_candidates(query, fallback_queries=fallback_queries)
+        for q in candidates:
+            for src in self.sources:
+                hits = self._search_source(src, q, media_type)
+                logger.info("Source '%s' returned %d valid %s items for '%s'", src, len(hits), media_type, q)
+                for url, ext in hits:
+                    local_file = self._download_media(url, ext=ext, label=src)
+                    if local_file:
+                        if self.search_all_sources_first_match:
+                            logger.info("First match placed from '%s': %s", src, local_file)
+                        return local_file
+        return None
