@@ -90,11 +90,12 @@ def discover_live_models(
     if cache_path and cache_path.exists():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
-            entry = cached.get(provider)
-            if entry and (time.time() - float(entry.get("fetched_at", 0))) < ttl_seconds:
-                models = entry.get("models") or []
-                if models:
-                    return models
+            if isinstance(cached, dict):
+                entry = cached.get(provider)
+                if isinstance(entry, dict) and (time.time() - float(entry.get("fetched_at", 0))) < ttl_seconds:
+                    models = entry.get("models") or []
+                    if models:
+                        return models
         except Exception:
             pass
 
@@ -189,9 +190,11 @@ def discover_live_models(
     if cache_path and discovered:
         try:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            existing = {}
+            existing: Dict[str, Any] = {}
             if cache_path.exists():
-                existing = json.loads(cache_path.read_text(encoding="utf-8"))
+                loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    existing = loaded
             existing[provider] = {
                 "fetched_at": time.time(),
                 "updated_at_iso": datetime.now(timezone.utc).isoformat(),
@@ -360,7 +363,7 @@ class KeySystem:
         logger: Optional[Any] = None,
     ) -> None:
         cfg = config or {}
-        llm_cfg = cfg.get("llm_providers", {})
+        llm_cfg = cfg.get("llm_providers", {}) if isinstance(cfg.get("llm_providers"), dict) else {}
         self.work_dir = Path(work_dir)
         self.logger = custom_logger or logger or globals()["logger"]
         self.cache_file = self.work_dir / "state" / "live_models_cache.json"
@@ -370,7 +373,7 @@ class KeySystem:
             str(p).lower().strip()
             for p in llm_cfg.get("failover_order", ["gemini", "groq", "openrouter"])
         ]
-        providers_cfg: Dict[str, Any] = llm_cfg.get("providers", {})
+        providers_cfg: Dict[str, Any] = llm_cfg.get("providers", {}) if isinstance(llm_cfg.get("providers"), dict) else {}
         self.pools: Dict[str, ProviderPool] = {}
         self.models_by_provider: Dict[str, List[str]] = {}
 
@@ -385,6 +388,8 @@ class KeySystem:
 
         for name in ordered_names:
             p_cfg = providers_cfg.get(name) or providers_cfg.get(name.upper()) or {}
+            if not isinstance(p_cfg, dict):
+                p_cfg = {}
             enabled = bool(p_cfg.get("enabled", True))
             env_var = str(p_cfg.get("env_var") or f"{name.upper()}_API_KEYS")
             cooldown_sec = float(p_cfg.get("cooldown_seconds", 120))
@@ -410,6 +415,41 @@ class KeySystem:
                 sample_api_key=sample_key,
                 cache_path=self.cache_file,
             )
+
+    def get_keys(self, provider: str) -> List[str]:
+        prov = provider.lower().strip()
+        pool = self.pools.get(prov)
+        if not pool or not pool.enabled or not pool.slots:
+            return []
+        now = time.time()
+        return [s.secret for s in pool.slots if s.is_available(now)]
+
+    def record_result(
+        self,
+        provider: str,
+        key: str,
+        success: bool,
+        status_code: Optional[int] = None,
+        latency_ms: float = 0.0,
+    ) -> None:
+        prov = provider.lower().strip()
+        pool = self.pools.get(prov)
+        if not pool:
+            return
+        for slot in pool.slots:
+            if slot.secret == key:
+                if success:
+                    slot.record_success(latency_ms=latency_ms)
+                else:
+                    msg = f"HTTP {status_code}" if status_code is not None else "request_failed"
+                    is_qa = status_code in (401, 403, 429) if status_code is not None else None
+                    slot.record_failure(
+                        exc_or_msg=msg,
+                        is_quota_or_auth=is_qa,
+                        custom_cooldown=pool.cooldown_seconds,
+                        log_ref=self.logger,
+                    )
+                break
 
     def get_key(self, provider: str) -> Optional[KeySlot]:
         prov = provider.lower().strip()
@@ -615,8 +655,11 @@ class KeySystem:
         data, md_text = self.build_status_report()
         json_path = self.local_report_dir / "key_status.json"
         md_path = self.local_report_dir / "key_report.md"
-        json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        md_path.write_text(md_text, encoding="utf-8")
+        try:
+            json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            md_path.write_text(md_text, encoding="utf-8")
+        except Exception as exc:
+            self.logger.warning("Failed writing local key reports: %s", exc)
         return json_path, md_path
 
     def sync_to_drive(
