@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,13 +30,13 @@ class FootageItem:
 
 class FootageFetcher:
     """
-    Searches all configured free footage/image sources at once and takes the
-    first usable match that downloads cleanly.
+    Searches configured free footage/image sources concurrently with smart
+    query fallback, media validation, and local caching.
     """
 
     def __init__(self, config: Optional[Dict[str, Any]] = None) -> None:
         cfg = config or {}
-        footage_cfg = cfg.get("footage", {})
+        footage_cfg = cfg.get("footage", {}) or {}
 
         self.min_width: int = int(footage_cfg.get("min_width", 1280))
         self.min_height: int = int(footage_cfg.get("min_height", 720))
@@ -46,7 +47,7 @@ class FootageFetcher:
             footage_cfg.get("search_all_sources_first_match", True)
         )
 
-        work_dir = cfg.get("project", {}).get("work_dir", "/tmp/docu_work")
+        work_dir = (cfg.get("project", {}) or {}).get("work_dir", "/tmp/docu_work")
         self.cache_dir = Path(work_dir) / "footage_cache"
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.cache_dir / "cache_index.json"
@@ -103,7 +104,7 @@ class FootageFetcher:
         self, url: str, headers: Optional[Dict[str, str]] = None
     ) -> Optional[Dict[str, Any]]:
         req_headers = {
-            "User-Agent": "YTAuto20DocuBot/1.0 (Educational Documentary Pipeline)",
+            "User-Agent": "YTAuto20DocuBot/1.3 (Educational Documentary Pipeline)",
             "Accept": "application/json",
         }
         if headers:
@@ -126,7 +127,24 @@ class FootageFetcher:
                 return False
             if self.prefer_landscape and item.width < item.height:
                 return False
+        if item.media_type == "video" and item.duration > 0 and item.duration < 2.0:
+            return False
         return True
+
+    @staticmethod
+    def _simplify_query(query: str) -> str:
+        stop_words = {
+            "high", "resolution", "3d", "render", "rendering", "parallax", "montage",
+            "visual", "visualization", "scene", "clip", "footage", "video", "image",
+            "adjustable", "sliders", "with", "and", "the", "of", "in", "for", "on", "to",
+        }
+        tokens = [
+            w for w in re.findall(r"[a-zA-Z0-9]+", (query or "").lower())
+            if w not in stop_words and len(w) > 2
+        ]
+        if not tokens:
+            return " ".join((query or "").split()[:4]).strip()
+        return " ".join(tokens[:4])
 
     def search_all(self, query: str, media_type: str = "video") -> List[FootageItem]:
         """Search all configured free sources simultaneously."""
@@ -159,6 +177,10 @@ class FootageFetcher:
                 except Exception as exc:
                     logger.warning("Source '%s' failed for '%s': %s", src, clean_query, exc)
 
+        # Prefer longer clips for video so multi-second documentary scenes feel smooth
+        if media_type == "video" and all_items:
+            all_items.sort(key=lambda x: (-float(x.duration or 0.0), -(x.width * x.height)))
+
         return all_items
 
     def download(self, item: FootageItem) -> Optional[FootageItem]:
@@ -168,9 +190,11 @@ class FootageFetcher:
 
         cache_key = hashlib.sha256(f"{item.source}:{item.url}".encode("utf-8")).hexdigest()[:16]
         cached_entry = self.cache_index.get(cache_key)
+        min_bytes = 25000 if item.media_type == "video" else 4000
+
         if cached_entry:
             cached_path = Path(cached_entry.get("local_path", ""))
-            if cached_path.exists() and cached_path.stat().st_size > 0:
+            if cached_path.exists() and cached_path.stat().st_size >= min_bytes:
                 item.local_path = str(cached_path)
                 return item
 
@@ -184,13 +208,17 @@ class FootageFetcher:
         dest_path = self.cache_dir / f"{item.source}_{cache_key}{ext}"
         req = urllib.request.Request(
             item.url,
-            headers={"User-Agent": "YTAuto20DocuBot/1.0 (Educational Documentary Pipeline)"},
+            headers={"User-Agent": "YTAuto20DocuBot/1.3 (Educational Documentary Pipeline)"},
             method="GET",
         )
         try:
-            with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 30)) as resp:
+            with urllib.request.urlopen(req, timeout=max(self.timeout_sec, 35)) as resp:
                 data = resp.read()
-                if not data:
+                if not data or len(data) < min_bytes:
+                    return None
+                # Guard against HTML error pages saved as media
+                head_snip = data[:256].lstrip().lower()
+                if head_snip.startswith(b"<!doctype html") or head_snip.startswith(b"<html"):
                     return None
                 dest_path.write_bytes(data)
 
@@ -214,18 +242,24 @@ class FootageFetcher:
     def fetch_first_match(self, query: str, media_type: str = "video") -> Optional[FootageItem]:
         """
         Search all sources at once and download/return the first usable match
-        that succeeds.
+        that succeeds; if initial query yields nothing, retry with simplified keywords.
         """
-        candidates = self.search_all(query=query, media_type=media_type)
-        for item in candidates:
-            downloaded = self.download(item)
-            if downloaded and downloaded.local_path:
-                logger.info(
-                    "First match placed from '%s': %s",
-                    downloaded.source,
-                    downloaded.local_path,
-                )
-                return downloaded
+        queries_to_try = [query.strip()]
+        simplified = self._simplify_query(query)
+        if simplified and simplified.lower() != query.strip().lower():
+            queries_to_try.append(simplified)
+
+        for q in queries_to_try:
+            candidates = self.search_all(query=q, media_type=media_type)
+            for item in candidates:
+                downloaded = self.download(item)
+                if downloaded and downloaded.local_path:
+                    logger.info(
+                        "First match placed from '%s': %s",
+                        downloaded.source,
+                        downloaded.local_path,
+                    )
+                    return downloaded
         return None
 
     # --- Free Source Adapters ---
