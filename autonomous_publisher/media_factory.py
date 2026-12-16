@@ -113,9 +113,25 @@ class MediaFactory:
                 if callable(fn):
                     try:
                         res = fn(text, str(out_mp3))
-                        cand = str(res) if isinstance(res, str) and res else str(out_mp3)
+                        cand = str(out_mp3)
+                        hinted_dur: Optional[float] = None
+                        if isinstance(res, str) and res:
+                            cand = res
+                        elif isinstance(res, dict):
+                            cand = str(res.get("audio_path") or res.get("path") or out_mp3)
+                            if res.get("duration_seconds") is not None:
+                                hinted_dur = float(res["duration_seconds"])
+                        elif res is not None:
+                            audio_attr = getattr(res, "audio_path", None) or getattr(res, "path", None)
+                            if audio_attr:
+                                cand = str(audio_attr)
+                            dur_attr = getattr(res, "duration_seconds", None)
+                            if dur_attr is not None:
+                                hinted_dur = float(dur_attr)
+
                         if os.path.exists(cand) and os.path.getsize(cand) > 512:
-                            return cand, _probe_seconds(cand, fallback_sec)
+                            probed = _probe_seconds(cand, hinted_dur if hinted_dur and hinted_dur > 0.5 else fallback_sec)
+                            return cand, probed
                     except Exception:
                         pass
 
@@ -247,12 +263,31 @@ class MediaFactory:
             logger.warning("Clip render fallback for %s: %s", out_mp4.name, exc)
             return False
 
-    def _concat_clips(self, clip_paths: List[str], out_mp4: Path) -> bool:
+    def _concat_clips(self, clip_paths: List[str], out_mp4: Path, copy_stream: bool = False) -> bool:
         ffmpeg = shutil.which("ffmpeg")
         if not ffmpeg or not clip_paths:
             return False
+        valid_clips = [p for p in clip_paths if p and os.path.exists(p) and os.path.getsize(p) > 512]
+        if not valid_clips:
+            return False
+
         list_file = out_mp4.parent / f"{out_mp4.stem}_concat.txt"
-        list_file.write_text("\n".join(f"file '{Path(p).resolve()}'" for p in clip_paths) + "\n", encoding="utf-8")
+        list_file.write_text("\n".join(f"file '{Path(p).resolve()}'" for p in valid_clips) + "\n", encoding="utf-8")
+
+        if copy_stream:
+            try:
+                subprocess.run(
+                    [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(list_file), "-c", "copy", str(out_mp4)],
+                    check=True,
+                    capture_output=True,
+                    timeout=180,
+                )
+                if out_mp4.exists() and out_mp4.stat().st_size > 1024:
+                    return True
+            except Exception:
+                pass
+
+        dyn_timeout = min(900, max(240, len(valid_clips) * 25))
         try:
             subprocess.run(
                 [
@@ -276,13 +311,53 @@ class MediaFactory:
                 ],
                 check=True,
                 capture_output=True,
-                timeout=360,
+                timeout=dyn_timeout,
             )
             return out_mp4.exists() and out_mp4.stat().st_size > 1024
         except Exception as exc:
             logger.error("Concat failed for %s: %s", out_mp4.name, exc)
-            shutil.copy2(clip_paths[0], out_mp4)
+            shutil.copy2(valid_clips[0], out_mp4)
             return out_mp4.exists()
+
+    def _render_still_fallback_video(self, image_path: str, out_mp4: Path, duration: float = 10.0) -> bool:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg or not image_path or not os.path.exists(image_path):
+            return False
+        try:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-y",
+                    "-loop",
+                    "1",
+                    "-i",
+                    image_path,
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=44100:cl=stereo",
+                    "-t",
+                    f"{max(5.0, duration):.1f}",
+                    "-vf",
+                    f"scale=1920:1080:force_original_aspect_ratio=decrease,pad=1920:1080:(ow-iw)/2:(oh-ih)/2,fps={self.fps},format=yuv420p",
+                    "-c:v",
+                    self.vcodec,
+                    "-preset",
+                    "ultrafast",
+                    "-crf",
+                    str(self.crf),
+                    "-c:a",
+                    self.acodec,
+                    "-shortest",
+                    str(out_mp4),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=90,
+            )
+            return out_mp4.exists() and out_mp4.stat().st_size > 1024
+        except Exception:
+            return False
 
     def build_long_video(self, plan: Dict[str, Any], stem: str, slot_index: int) -> Dict[str, Any]:
         meta = self.studio.build_package(plan, format_type="long", slot_index=slot_index)
@@ -311,6 +386,7 @@ class MediaFactory:
                     (" ".join(sentences[:mid]) or narr, half, "a"),
                     (" ".join(sentences[mid:]) or narr, scene_dur - half, "b"),
                 ]
+                sub_clips: List[str] = []
                 for p_text, p_dur, suffix in parts:
                     sub_sc = dict(sc)
                     sub_sc["on_screen_text"] = p_text[:72]
@@ -319,12 +395,15 @@ class MediaFactory:
                     media = self._fetch_scene_media(sub_sc, idx * 10 + (1 if suffix == "b" else 0))
                     sub_clip = self.stage_dir / f"{stem}_c_{idx:03d}_{suffix}.mp4"
                     if self._render_clip_with_motion(media, sub_sc, None, p_dur, sub_clip, 1920, 1080):
-                        clips.append(str(sub_clip))
-                if clips and aud:
+                        sub_clips.append(str(sub_clip))
+                if sub_clips and aud:
                     combined_sc = self.stage_dir / f"{stem}_sc_{idx:03d}.mp4"
-                    scene_sub_clips = clips[-2:] if len(clips) >= 2 else clips[-1:]
-                    if len(scene_sub_clips) > 1 and self._concat_clips(scene_sub_clips, combined_sc):
-                        clips = clips[:-2] + [str(combined_sc)]
+                    if len(sub_clips) > 1 and self._concat_clips(sub_clips, combined_sc, copy_stream=True):
+                        clips.append(str(combined_sc))
+                    else:
+                        clips.extend(sub_clips)
+                else:
+                    clips.extend(sub_clips)
                 total_sec += scene_dur
             else:
                 media = self._fetch_scene_media(sc, idx)
@@ -334,9 +413,9 @@ class MediaFactory:
                     total_sec += scene_dur
 
         if clips:
-            self._concat_clips(clips, final_mp4)
-        else:
-            shutil.copy2(thumb_png, final_mp4)
+            self._concat_clips(clips, final_mp4, copy_stream=False)
+        elif thumb_png.exists():
+            self._render_still_fallback_video(str(thumb_png), final_mp4, duration=15.0)
 
         return {
             "format": "long",
@@ -368,8 +447,8 @@ class MediaFactory:
         sc_copy["on_screen_text"] = meta["title"][:65]
         media = self._fetch_scene_media(sc_copy, idx=900 + slot_index)
         ok = self._render_clip_with_motion(media, sc_copy, aud, dur, final_mp4, 1080, 1920)
-        if not ok and os.path.exists(thumb_png):
-            shutil.copy2(thumb_png, final_mp4)
+        if not ok and thumb_png.exists():
+            self._render_still_fallback_video(str(thumb_png), final_mp4, duration=dur)
 
         return {
             "format": "short",
