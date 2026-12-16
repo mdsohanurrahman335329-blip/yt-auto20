@@ -31,6 +31,13 @@ DEFAULT_OPENROUTER_MODELS = [
     "google/gemma-3-27b-it:free",
 ]
 
+_FILLER_SENTENCES: List[str] = [
+    "Careful observation of {topic} confirms that underlying physical constraints shape every visible outcome.",
+    "Small shifts in capacity, timing, or pressure can compound across connected stages of {topic}.",
+    "Comparing real-world benchmarks alongside theoretical limits clarifies why outcomes diverge in practice.",
+    "Tracking each link in {topic} reveals where bottlenecks form before they become obvious on the surface.",
+]
+
 
 def _extract_json_block(text: str) -> Optional[Any]:
     raw = (text or "").strip()
@@ -149,6 +156,7 @@ def _build_structured_fallback_plan(
     ]
 
     scenes: List[Dict[str, Any]] = []
+    filler_idx = 0
     for idx in range(total_scenes):
         stage_name, v_type, base_line = stages[idx % len(stages)]
         part_num = idx + 1
@@ -160,9 +168,9 @@ def _build_structured_fallback_plan(
         narration = " ".join(narration_sentences)
         words = narration.split()
         while len(words) < words_per_scene:
-            words.extend(
-                f"Careful observation of {topic} confirms that underlying constraints shape every visible outcome.".split()
-            )
+            tmpl = _FILLER_SENTENCES[filler_idx % len(_FILLER_SENTENCES)]
+            filler_idx += 1
+            words.extend(tmpl.format(topic=topic).split())
         narration = " ".join(words[: max(words_per_scene, 45)])
 
         primary_q, fallbacks = _derive_visual_queries(topic, narration, v_type)
@@ -215,11 +223,22 @@ class LLMClient:
         )
         self._cooldown_until: Dict[str, float] = {}
 
+    @staticmethod
+    def _dedup_keys(raw_keys: List[Any]) -> List[str]:
+        out: List[str] = []
+        seen: set[str] = set()
+        for item in raw_keys:
+            k = str(item or "").strip()
+            if k and k not in seen:
+                seen.add(k)
+                out.append(k)
+        return out
+
     def _keys_for_provider(self, provider: str) -> List[str]:
         p_cfg = self.providers_cfg.get(provider) if isinstance(self.providers_cfg.get(provider), dict) else {}
         env_var = str(p_cfg.get("env_var") or f"{provider.upper()}_API_KEYS")
         raw_val = os.environ.get(env_var, "") or os.environ.get(f"{provider.upper()}_API_KEY", "")
-        keys = [k.strip() for k in re.split(r"[\s,;]+", raw_val) if k.strip()]
+        keys = self._dedup_keys(re.split(r"[\s,;]+", raw_val))
 
         if self.key_manager is not None:
             for method_name in ("get_keys", "get_provider_keys", "available_keys"):
@@ -228,13 +247,25 @@ class LLMClient:
                     try:
                         res = fn(provider)
                         if isinstance(res, list) and res:
-                            km_keys = [str(k).strip() for k in res if str(k).strip()]
+                            km_keys = self._dedup_keys(res)
                             if km_keys:
                                 keys = km_keys
                                 break
                     except Exception:
                         pass
         return keys
+
+    def _models_for_provider(self, provider: str, default_models: List[str]) -> List[str]:
+        p_cfg = self.providers_cfg.get(provider) if isinstance(self.providers_cfg.get(provider), dict) else {}
+        cfg_models = p_cfg.get("models")
+        if isinstance(cfg_models, list) and cfg_models:
+            cleaned = [str(m).strip() for m in cfg_models if str(m).strip()]
+            if cleaned:
+                return cleaned
+        single_model = str(p_cfg.get("model") or "").strip()
+        if single_model:
+            return [single_model, *default_models]
+        return list(default_models)
 
     def _report_key_outcome(self, provider: str, key: str, ok: bool, status_code: Optional[int] = None) -> None:
         if self.key_manager is None:
@@ -254,11 +285,18 @@ class LLMClient:
                 except Exception:
                     pass
 
-    def _call_gemini(self, api_key: str, system_prompt: str, user_prompt: str) -> tuple[str, Optional[int]]:
+    def _call_gemini(
+        self,
+        api_key: str,
+        system_prompt: str,
+        user_prompt: str,
+        models: Optional[List[str]] = None,
+    ) -> tuple[str, Optional[int]]:
         if requests is None:
             raise RuntimeError("requests package not installed")
+        model_list = models or self._models_for_provider("gemini", DEFAULT_GEMINI_MODELS)
         last_err = "Gemini request failed"
-        for model in DEFAULT_GEMINI_MODELS:
+        for model in model_list:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
             payload = {
                 "contents": [{"parts": [{"text": f"{system_prompt}\n\n{user_prompt}"}]}],
@@ -339,20 +377,27 @@ class LLMClient:
             for key in keys:
                 try:
                     if provider == "gemini":
-                        out, code = self._call_gemini(key, system_prompt, user_prompt)
-                    elif provider == "groq":
-                        out, code = self._call_openai_compatible(
-                            "https://api.groq.com/openai/v1/chat/completions",
+                        out, code = self._call_gemini(
                             key,
-                            DEFAULT_GROQ_MODELS,
+                            system_prompt,
+                            user_prompt,
+                            models=self._models_for_provider("gemini", DEFAULT_GEMINI_MODELS),
+                        )
+                    elif provider == "groq":
+                        endpoint = str(p_cfg.get("endpoint") or "https://api.groq.com/openai/v1/chat/completions")
+                        out, code = self._call_openai_compatible(
+                            endpoint,
+                            key,
+                            self._models_for_provider("groq", DEFAULT_GROQ_MODELS),
                             system_prompt,
                             user_prompt,
                         )
                     elif provider == "openrouter":
+                        endpoint = str(p_cfg.get("endpoint") or "https://openrouter.ai/api/v1/chat/completions")
                         out, code = self._call_openai_compatible(
-                            "https://openrouter.ai/api/v1/chat/completions",
+                            endpoint,
                             key,
-                            DEFAULT_OPENROUTER_MODELS,
+                            self._models_for_provider("openrouter", DEFAULT_OPENROUTER_MODELS),
                             system_prompt,
                             user_prompt,
                         )
@@ -493,10 +538,8 @@ class LLMClient:
         idx_cycle = 0
         while total_words < min_words and normalized_scenes:
             target_sc = normalized_scenes[idx_cycle % len(normalized_scenes)]
-            extra = (
-                f" In deeper context, {topic} illustrates how real-world constraints and measurable variables "
-                f"shape outcomes over time rather than happening in isolation."
-            )
+            tmpl = _FILLER_SENTENCES[idx_cycle % len(_FILLER_SENTENCES)]
+            extra = f" {tmpl.format(topic=topic)}"
             target_sc["narration"] = f"{target_sc['narration']}{extra}".strip()
             extra_words = len(extra.split())
             total_words += extra_words
