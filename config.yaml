@@ -103,23 +103,33 @@ render:
   crf: 21
   preset: "medium"
   max_scene_duration_seconds: 60
-  timeout_seconds: 60
+  timeout_seconds: 90
   retries_per_step: 2
   retry_backoff_seconds: 3
 
 footage:
   min_width: 1280
   min_height: 720
-  per_source_limit: 5
-  timeout_seconds: 20
+  per_source_limit: 2
+  timeout_seconds: 12
   prefer_landscape: true
-  search_all_sources_first_match: true
+  search_all_sources_first_match: false
   sources:
-    - "pexels"
     - "pixabay"
+    - "pexels"
     - "nasa"
     - "wikimedia"
     - "internet_archive"
+
+thumbnail:
+  use_ai_art: true
+  api_key: ""
+  api_url: ""
+  model: ""
+
+publishing:
+  youtube_enabled: true
+  facebook_enabled: true
 
 llm_providers:
   failover_order:
