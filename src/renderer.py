@@ -33,6 +33,11 @@ try:
 except Exception:
     VoiceEngine = None  # type: ignore
 
+try:
+    from autonomous_publisher.thumbnail import ThumbnailEngine
+except Exception:
+    ThumbnailEngine = None  # type: ignore
+
 logger = logging.getLogger("yt_auto20.renderer")
 
 
@@ -63,7 +68,6 @@ def _probe_media_duration(path: str, fallback: float = 10.0) -> float:
                     return val
         except Exception:
             pass
-    # Estimate from MP3/WAV file size (~16 KB/s for speech) if ffprobe is unavailable
     try:
         sz = os.path.getsize(path)
         if sz > 2048:
@@ -123,7 +127,7 @@ class DocumentaryRenderer:
         self.crf = int(r_cfg.get("crf") or 21)
         self.preset = str(r_cfg.get("preset") or "medium")
         self.max_scene_sec = float(r_cfg.get("max_scene_duration_seconds") or 60)
-        self.timeout_sec = int(r_cfg.get("timeout_seconds") or 60)
+        self.timeout_sec = int(r_cfg.get("timeout_seconds") or 90)
 
         m_cfg = v_cfg.get("motion_graphics") if isinstance(v_cfg.get("motion_graphics"), dict) else {}
         self.enable_captions = bool(m_cfg.get("enable_captions", True))
@@ -137,16 +141,47 @@ class DocumentaryRenderer:
         else:
             self.voice_engine = None
 
-    def _synthesize_scene_audio(self, narration: str, out_audio: Path, fallback_sec: float) -> Tuple[Optional[str], float]:
+        if ThumbnailEngine is not None:
+            try:
+                self.thumb_engine: Any = ThumbnailEngine(config)
+            except Exception:
+                self.thumb_engine = None
+        else:
+            self.thumb_engine = None
+
+    def _synthesize_scene_audio(
+        self,
+        narration: str,
+        out_audio: Path,
+        fallback_sec: float,
+    ) -> Tuple[Optional[str], float]:
         if self.voice_engine is not None:
             for method_name in ("synthesize", "generate_audio", "speak", "text_to_speech"):
                 fn = getattr(self.voice_engine, method_name, None)
                 if callable(fn):
                     try:
                         res = fn(narration, str(out_audio))
-                        cand = str(res) if isinstance(res, str) and res else str(out_audio)
+                        cand = str(out_audio)
+                        hinted_dur: Optional[float] = None
+                        if isinstance(res, str) and res:
+                            cand = res
+                        elif isinstance(res, dict):
+                            cand = str(res.get("audio_path") or res.get("path") or out_audio)
+                            if res.get("duration_seconds") is not None:
+                                hinted_dur = float(res["duration_seconds"])
+                        elif res is not None:
+                            audio_attr = getattr(res, "audio_path", None) or getattr(res, "path", None)
+                            if audio_attr:
+                                cand = str(audio_attr)
+                            dur_attr = getattr(res, "duration_seconds", None)
+                            if dur_attr is not None:
+                                hinted_dur = float(dur_attr)
+
                         if os.path.exists(cand) and os.path.getsize(cand) > 512:
-                            dur = _probe_media_duration(cand, fallback=fallback_sec)
+                            dur = _probe_media_duration(
+                                cand,
+                                fallback=hinted_dur if hinted_dur and hinted_dur > 0.5 else fallback_sec,
+                            )
                             return cand, dur
                     except Exception as exc:
                         logger.debug("Voice method %s failed: %s", method_name, exc)
@@ -161,7 +196,7 @@ class DocumentaryRenderer:
                         "-f",
                         "lavfi",
                         "-i",
-                        f"anullsrc=r=44100:cl=stereo",
+                        "anullsrc=r=44100:cl=stereo",
                         "-t",
                         str(max(3.0, fallback_sec)),
                         "-c:a",
@@ -231,7 +266,6 @@ class DocumentaryRenderer:
             header_font = _get_font(46)
             body_font = _get_font(32)
 
-            # Subtle border & accent bar
             draw.rectangle([48, 48, self.width - 48, self.height - 48], outline=(245, 158, 11), width=4)
             draw.text((100, 95), title_txt[:60], fill=(245, 158, 11), font=header_font)
 
@@ -297,7 +331,6 @@ class DocumentaryRenderer:
         if audio_path and os.path.exists(audio_path):
             cmd.extend(["-i", audio_path])
 
-        # Motion filter chain: smooth scale + subtle pan/zoom + optional caption strip
         if is_video:
             vf = (
                 f"scale={self.width}:{self.height}:force_original_aspect_ratio=increase,"
@@ -332,13 +365,16 @@ class DocumentaryRenderer:
         except Exception as exc:
             logger.warning("Scene %d render failed (%s), retrying basic clip", idx, exc)
             try:
+                basic_slide = self._create_graphic_slide(scene, self.build_dir / f"fallback_{idx:03d}.png")
+                if not basic_slide:
+                    return None
                 basic_cmd = [
                     ffmpeg,
                     "-y",
                     "-loop",
                     "1",
                     "-i",
-                    self._create_graphic_slide(scene, self.build_dir / f"fallback_{idx:03d}.png"),
+                    basic_slide,
                 ]
                 if audio_path and os.path.exists(audio_path):
                     basic_cmd.extend(["-i", audio_path, "-c:a", self.audio_codec, "-shortest"])
@@ -358,16 +394,31 @@ class DocumentaryRenderer:
                     ]
                 )
                 subprocess.run(basic_cmd, check=True, capture_output=True, timeout=60)
-                if out_clip.exists():
+                if out_clip.exists() and out_clip.stat().st_size > 1024:
                     return str(out_clip)
             except Exception:
                 pass
         return None
 
     def _create_thumbnail(self, plan: Dict[str, Any], out_thumb: Path) -> str:
+        topic_title = str(plan.get("title") or plan.get("topic") or "Documentary")
+        if self.thumb_engine is not None:
+            try:
+                built = self.thumb_engine.generate_thumbnail(
+                    topic=topic_title,
+                    out_path=str(out_thumb),
+                    plan=plan,
+                    platform="youtube",
+                    is_short=False,
+                    hook_style=str(plan.get("hook_style") or "high_tension"),
+                )
+                if built and os.path.exists(built) and os.path.getsize(built) > 4096:
+                    return built
+            except Exception:
+                pass
+
         if Image is None or ImageDraw is None:
             return ""
-        topic_title = str(plan.get("title") or plan.get("topic") or "Documentary")
         img = Image.new("RGB", (1280, 720), color=(15, 23, 42))
         draw = ImageDraw.Draw(img)
         font_big = _get_font(54)
@@ -422,6 +473,7 @@ class DocumentaryRenderer:
                 "\n".join(f"file '{Path(p).resolve()}'" for p in clip_paths) + "\n",
                 encoding="utf-8",
             )
+            concat_timeout = min(900, max(300, len(clip_paths) * 25))
             try:
                 subprocess.run(
                     [
@@ -445,7 +497,7 @@ class DocumentaryRenderer:
                     ],
                     check=True,
                     capture_output=True,
-                    timeout=300,
+                    timeout=concat_timeout,
                 )
             except Exception as exc:
                 logger.error("Final concat failed, copying first available clip: %s", exc)
@@ -453,12 +505,44 @@ class DocumentaryRenderer:
         elif clip_paths:
             shutil.copy2(clip_paths[0], final_video)
         else:
-            # Emergency placeholder video if ffmpeg/clips were unavailable
             fallback_slide = self._create_graphic_slide(
                 {"visual_type": "board_sketch", "on_screen_text": plan.get("title") or "Documentary"},
                 self.build_dir / "emergency_slide.png",
             )
-            if fallback_slide:
+            if fallback_slide and ffmpeg:
+                try:
+                    subprocess.run(
+                        [
+                            ffmpeg,
+                            "-y",
+                            "-loop",
+                            "1",
+                            "-i",
+                            fallback_slide,
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "anullsrc=r=44100:cl=stereo",
+                            "-t",
+                            "10.0",
+                            "-vf",
+                            f"scale={self.width}:{self.height},fps={self.fps},format=yuv420p",
+                            "-c:v",
+                            self.video_codec,
+                            "-preset",
+                            "ultrafast",
+                            "-c:a",
+                            self.audio_codec,
+                            "-shortest",
+                            str(final_video),
+                        ],
+                        check=True,
+                        capture_output=True,
+                        timeout=60,
+                    )
+                except Exception:
+                    shutil.copy2(fallback_slide, final_video)
+            elif fallback_slide:
                 shutil.copy2(fallback_slide, final_video)
 
         return {
