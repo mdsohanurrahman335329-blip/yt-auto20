@@ -8,16 +8,25 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional
 
-from src.key_manager import KeyManager, KeySlot
+try:
+    from src.key_system import DEFAULT_MODELS as LIVE_DEFAULT_MODELS
+    from src.key_system import KeyManager, KeySlot
+except ImportError:
+    from src.key_manager import KeyManager, KeySlot
+
+    LIVE_DEFAULT_MODELS = {
+        "gemini": ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"],
+        "groq": ["llama-3.3-70b-versatile", "llama-3.1-8b-instant", "mixtral-8x7b-32768"],
+        "openrouter": ["openrouter/free", "meta-llama/llama-3.3-70b-instruct:free"],
+    }
 
 logger = logging.getLogger(__name__)
 
 
 class LLMClient:
     """
-    Multi-provider LLM client with round-robin key rotation and automatic failover
-    across Gemini, Groq, OpenRouter, and any extra free OpenAI-compatible provider
-    configured in config.yaml.
+    Multi-provider LLM client using KeySystem for round-robin rotation,
+    live discovered models, quota-conscious attempt limits, and automatic failover.
     """
 
     DEFAULT_MODELS: Dict[str, str] = {
@@ -26,12 +35,40 @@ class LLMClient:
         "openrouter": os.getenv("OPENROUTER_MODEL", "openrouter/free"),
     }
 
-    def __init__(self, config: Dict[str, Any], key_manager: Optional[KeyManager] = None) -> None:
+    def __init__(
+        self,
+        config: Dict[str, Any],
+        key_manager: Optional[KeyManager] = None,
+        max_attempts_per_call: int = 6,
+    ) -> None:
         self.config = config
         self.key_manager = key_manager or KeyManager(config)
         self.timeout_sec: int = int(config.get("render", {}).get("timeout_seconds", 45))
         self.hook_cfg: Dict[str, Any] = config.get("hook_rules", {})
         self.visual_cfg: Dict[str, Any] = config.get("visual_style", {})
+        self.max_attempts_per_call: int = max(1, int(max_attempts_per_call))
+
+    def _resolve_model(self, provider: str, override_model: Optional[str] = None) -> str:
+        if override_model:
+            return override_model
+        prov = provider.lower().strip()
+
+        # 1. Check live discovered models from KeySystem first
+        discovered_map = getattr(self.key_manager, "models_by_provider", None) or {}
+        discovered_list = discovered_map.get(prov) or []
+        if discovered_list:
+            return str(discovered_list[0])
+
+        # 2. Check config.yaml model if explicitly set
+        p_cfg = self.config.get("llm_providers", {}).get("providers", {}).get(prov, {})
+        if p_cfg.get("model"):
+            return str(p_cfg["model"])
+
+        # 3. Fallback to DEFAULT_MODELS or LIVE_DEFAULT_MODELS
+        if self.DEFAULT_MODELS.get(prov):
+            return str(self.DEFAULT_MODELS[prov])
+        fb_list = LIVE_DEFAULT_MODELS.get(prov) or []
+        return str(fb_list[0]) if fb_list else "default"
 
     def _post_json(
         self, url: str, payload: Dict[str, Any], headers: Dict[str, str]
@@ -44,11 +81,16 @@ class LLMClient:
             raw = resp.read().decode("utf-8", errors="replace")
             return json.loads(raw)
 
-    def _call_gemini(self, slot: KeySlot, system_prompt: str, user_prompt: str) -> str:
-        model = self.DEFAULT_MODELS.get("gemini", "gemini-2.5-flash")
+    def _call_gemini(
+        self,
+        api_key: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{model}:generateContent?key={slot.secret}"
+            f"{model}:generateContent?key={api_key}"
         )
         payload = {
             "systemInstruction": {"parts": [{"text": system_prompt}]},
@@ -58,11 +100,11 @@ class LLMClient:
         data = self._post_json(url, payload, headers={})
         candidates = data.get("candidates", [])
         if not candidates:
-            raise RuntimeError("Empty Gemini response candidates")
+            raise RuntimeError(f"Empty Gemini response candidates (model={model})")
         parts = candidates[0].get("content", {}).get("parts", [])
         text = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
         if not text:
-            raise RuntimeError("Empty Gemini text output")
+            raise RuntimeError(f"Empty Gemini text output (model={model})")
         return text
 
     def _call_openai_compatible(
@@ -88,46 +130,67 @@ class LLMClient:
         data = self._post_json(base_url, payload, headers=headers)
         choices = data.get("choices", [])
         if not choices:
-            raise RuntimeError("Empty chat completion choices")
+            raise RuntimeError(f"Empty chat completion choices (model={model})")
         msg = choices[0].get("message", {})
         content = (msg.get("content") or "").strip()
         if not content:
-            raise RuntimeError("Empty chat completion content")
+            raise RuntimeError(f"Empty chat completion content (model={model})")
         return content
 
-    def _call_slot(self, slot: KeySlot, system_prompt: str, user_prompt: str) -> str:
-        prov = slot.provider.lower()
+    def _call_with_secret(
+        self,
+        provider: str,
+        api_key: str,
+        model: str,
+        system_prompt: str,
+        user_prompt: str,
+    ) -> str:
+        prov = provider.lower().strip()
         p_cfg = self.config.get("llm_providers", {}).get("providers", {}).get(prov, {})
-        model = str(p_cfg.get("model") or self.DEFAULT_MODELS.get(prov) or "")
+        resolved_model = model or self._resolve_model(prov)
 
         if prov == "gemini":
-            return self._call_gemini(slot, system_prompt, user_prompt)
+            return self._call_gemini(
+                api_key=api_key,
+                model=resolved_model,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+            )
         if prov == "groq":
             return self._call_openai_compatible(
                 base_url="https://api.groq.com/openai/v1/chat/completions",
-                model=model or "llama-3.3-70b-versatile",
-                api_key=slot.secret,
+                model=resolved_model,
+                api_key=api_key,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
             )
         if prov == "openrouter":
             return self._call_openai_compatible(
                 base_url="https://openrouter.ai/api/v1/chat/completions",
-                model=model or "openrouter/free",
-                api_key=slot.secret,
+                model=resolved_model,
+                api_key=api_key,
                 system_prompt=system_prompt,
                 user_prompt=user_prompt,
                 extra_headers={"HTTP-Referer": "https://github.com/yt-auto20"},
             )
 
-        # Future free OpenAI-compatible provider configured via config.yaml
         base_url = str(p_cfg.get("base_url") or "").strip()
-        if not base_url or not model:
+        if not base_url or not resolved_model:
             raise RuntimeError(f"Provider '{prov}' missing base_url or model in config.yaml")
         return self._call_openai_compatible(
             base_url=base_url,
-            model=model,
+            model=resolved_model,
+            api_key=api_key,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
+
+    def _call_slot(self, slot: KeySlot, system_prompt: str, user_prompt: str) -> str:
+        model = self._resolve_model(slot.provider)
+        return self._call_with_secret(
+            provider=slot.provider,
             api_key=slot.secret,
+            model=model,
             system_prompt=system_prompt,
             user_prompt=user_prompt,
         )
@@ -139,10 +202,10 @@ class LLMClient:
         preferred_providers: Optional[List[str]] = None,
     ) -> str:
         """
-        Try available keys in failover order. Automatically marks quota/auth or
-        transient errors on a key and moves to the next key/provider.
+        Try available keys in failover order with a strict attempt cap to save quota.
+        Records specific error details on failed keys for Drive reporting.
         """
-        candidates = self.key_manager.iter_candidate_keys(preferred_providers)
+        candidates = self.key_manager.iter_candidate_keys(preferred_providers)[: self.max_attempts_per_call]
         last_error: Optional[Exception] = None
 
         for slot in candidates:
@@ -151,16 +214,31 @@ class LLMClient:
                 self.key_manager.mark_success(slot)
                 return result
             except urllib.error.HTTPError as exc:
-                last_error = exc
+                detail = ""
+                try:
+                    detail = exc.read().decode("utf-8", errors="replace")[:180]
+                except Exception:
+                    pass
+                err_msg = f"HTTP {exc.code} {exc.reason}: {detail}".strip()
+                wrapped = RuntimeError(err_msg)
+                last_error = wrapped
                 is_quota_or_auth = exc.code in (401, 402, 403, 429)
-                self.key_manager.mark_failure(slot, is_quota_or_auth=is_quota_or_auth)
+                self.key_manager.mark_failure(
+                    slot,
+                    is_quota_or_auth=is_quota_or_auth,
+                    error=err_msg,
+                )
             except Exception as exc:
                 last_error = exc
                 msg = str(exc).lower()
                 is_quota_or_auth = any(
                     tok in msg for tok in ("429", "quota", "rate limit", "resource_exhausted", "401", "403")
                 )
-                self.key_manager.mark_failure(slot, is_quota_or_auth=is_quota_or_auth)
+                self.key_manager.mark_failure(
+                    slot,
+                    is_quota_or_auth=is_quota_or_auth,
+                    error=str(exc),
+                )
 
         raise RuntimeError(f"All configured LLM keys failed. Last error: {last_error}")
 
