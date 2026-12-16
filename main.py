@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from autonomous_publisher.engine import AutonomousSuite
 from src.config_loader import load_config
 from src.drive import DriveManager
 from src.footage import FootageFetcher
@@ -166,6 +168,74 @@ def _cleanup_temp(config: Dict[str, Any]) -> None:
                 logger.warning("Could not remove temp path %s: %s", child, exc)
 
 
+def _run_autonomous_daily_suite(
+    config: Dict[str, Any],
+    key_system: KeySystem,
+    drive: DriveManager,
+    explicit_topic: Optional[str],
+) -> Dict[str, Any]:
+    """Runs 3 Long (8-12 min) + 3 Short videos, metadata/thumbnails, social publish, and retention learning."""
+    long_count = int(os.environ.get("LONG_VIDEOS_PER_DAY", "3") or "3")
+    short_count = int(os.environ.get("SHORT_VIDEOS_PER_DAY", "3") or "3")
+
+    suite = AutonomousSuite(config=config, key_manager=key_system)
+    if explicit_topic and explicit_topic.strip():
+        clean_t = explicit_topic.strip()
+        suite.brain.pick_highest_retention_topic = lambda seed_index=0, ct=clean_t: {  # type: ignore[method-assign]
+            "topic": ct,
+            "title": ct[:95],
+            "hook": f"Look closely at what happens inside {ct}—and why most people miss the turning point.",
+            "visual_style": "board_sketch",
+            "footage_query": "science engineering documentary",
+            "archetype": "explicit_topic",
+            "predicted_retention_score": 92.0,
+        }
+
+    daily_summary = suite.run_daily_schedule(
+        long_count=long_count,
+        short_count=short_count,
+    )
+
+    # Upload generated Long & Short assets to Google Drive 'outputs' when available
+    for item in (daily_summary.get("long_videos") or []) + (daily_summary.get("short_videos") or []):
+        if not isinstance(item, dict):
+            continue
+        v_path = str(item.get("video_path") or "")
+        t_path = str(item.get("thumbnail_path") or "")
+        if v_path and Path(v_path).exists():
+            try:
+                drive.upload_file(
+                    local_path=v_path,
+                    folder_key="outputs",
+                    remote_name=Path(v_path).name,
+                    mime_type="video/mp4",
+                    app_properties={
+                        "format": str(item.get("format") or "long"),
+                        "autonomous_suite": "true",
+                    },
+                    overwrite=False,
+                )
+            except Exception as exc:
+                logger.warning("Drive upload skipped for %s: %s", Path(v_path).name, exc)
+        if t_path and Path(t_path).exists():
+            try:
+                drive.upload_file(
+                    local_path=t_path,
+                    folder_key="outputs",
+                    remote_name=Path(t_path).name,
+                    mime_type="image/png",
+                    app_properties={
+                        "format": str(item.get("format") or "long"),
+                        "autonomous_suite": "true",
+                    },
+                    overwrite=False,
+                )
+            except Exception as exc:
+                logger.warning("Drive thumbnail upload skipped for %s: %s", Path(t_path).name, exc)
+
+    return daily_summary
+
+
 def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") -> Dict[str, Any]:
     config = load_config(config_path)
     work_dir = str(config.get("project", {}).get("work_dir", "/tmp/docu_work"))
@@ -274,6 +344,22 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
         result_summary["reserve_refilled_count"] = refilled
     except Exception as exc:
         logger.warning("Reserve refill skipped due to error: %s", exc)
+
+    # Run 3 Long + 3 Short autonomous publishing & retention-learning schedule
+    try:
+        suite_summary = _run_autonomous_daily_suite(
+            config=config,
+            key_system=key_system,
+            drive=drive,
+            explicit_topic=topic,
+        )
+        result_summary["autonomous_suite"] = {
+            "long_videos_produced": suite_summary.get("long_videos_produced", 0),
+            "short_videos_produced": suite_summary.get("short_videos_produced", 0),
+            "active_fixes": suite_summary.get("active_fixes"),
+        }
+    except Exception as exc:
+        logger.warning("Autonomous daily suite skipped/fallback due to error: %s", exc)
 
     # Sync key health & model report to Google Drive before temp cleanup
     _sync_key_reports_to_drive(key_system=key_system, drive=drive, config=config)
