@@ -6,9 +6,10 @@ import hashlib
 import json
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 try:
     import requests
@@ -20,6 +21,13 @@ from autonomous_publisher.thumbnail import ThumbnailEngine
 from autonomous_publisher.yt_seo import generate_youtube_metadata
 
 logger = logging.getLogger("yt_auto20.social_publisher")
+
+
+def _is_transient_pipe_err(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionError, TimeoutError)):
+        return True
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("broken pipe", "errno 32", "connection reset", "connection aborted", "timed out", "timeout"))
 
 
 class SocialPublisher:
@@ -68,6 +76,22 @@ class SocialPublisher:
     def _append_outbox(self, record: Dict[str, Any]) -> None:
         with open(self.outbox_log, "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def _post_with_retry(self, send_fn: Callable[[], Any], retries: int = 2, delay_sec: float = 1.5) -> Any:
+        last_exc: Optional[BaseException] = None
+        for attempt in range(retries):
+            try:
+                return send_fn()
+            except BaseException as exc:
+                last_exc = exc
+                if _is_transient_pipe_err(exc) and attempt < retries - 1:
+                    logger.warning("Transient upload pipe/network error (%s), retrying...", exc)
+                    time.sleep(delay_sec * (attempt + 1))
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+        return None
 
     def _resolve_platform_thumbnail(
         self,
@@ -128,9 +152,10 @@ class SocialPublisher:
             if is_short
             else f"https://graph.facebook.com/v21.0/{self.fb_page_id}/videos"
         )
-        try:
+
+        def _send_fb() -> Any:
             with open(video_path, "rb") as vf:
-                resp = requests.post(
+                return requests.post(
                     endpoint,
                     data={
                         "access_token": self.fb_token,
@@ -138,8 +163,11 @@ class SocialPublisher:
                         "description": description[:2000],
                     },
                     files={"source": (os.path.basename(video_path), vf, "video/mp4")},
-                    timeout=180,
+                    timeout=240,
                 )
+
+        try:
+            resp = self._post_with_retry(_send_fb, retries=2, delay_sec=2.0)
             if resp.status_code in (200, 201):
                 body = resp.json()
                 self._published_index[dkey] = {
@@ -150,25 +178,29 @@ class SocialPublisher:
                 self._save_published_index()
                 return {"platform": "facebook", "status": "published", "title": title, "response": body}
             return {"platform": "facebook", "status": "queued_retry", "http_status": resp.status_code, "title": title}
-        except Exception as exc:
+        except BaseException as exc:
             return {"platform": "facebook", "status": "queued_retry", "error": str(exc), "title": title}
 
     def _upload_youtube_thumbnail(self, access_token: str, video_id: str, thumb_path: str) -> bool:
         if not (access_token and video_id and thumb_path and os.path.exists(thumb_path) and requests is not None):
             return False
-        try:
+
+        def _send_thumb() -> Any:
             with open(thumb_path, "rb") as tf:
-                resp = requests.post(
+                return requests.post(
                     f"https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId={video_id}",
                     headers={
                         "Authorization": f"Bearer {access_token}",
                         "Content-Type": "image/png",
                     },
                     data=tf.read(),
-                    timeout=60,
+                    timeout=90,
                 )
+
+        try:
+            resp = self._post_with_retry(_send_thumb, retries=2, delay_sec=1.0)
             return resp.status_code in (200, 201)
-        except Exception:
+        except BaseException:
             return False
 
     def _publish_youtube_video(
@@ -200,15 +232,19 @@ class SocialPublisher:
             }
 
         try:
-            tok_resp = requests.post(
-                "https://oauth2.googleapis.com/token",
-                data={
-                    "client_id": client_id,
-                    "client_secret": client_secret,
-                    "refresh_token": refresh_token,
-                    "grant_type": "refresh_token",
-                },
-                timeout=30,
+            tok_resp = self._post_with_retry(
+                lambda: requests.post(
+                    "https://oauth2.googleapis.com/token",
+                    data={
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "refresh_token": refresh_token,
+                        "grant_type": "refresh_token",
+                    },
+                    timeout=45,
+                ),
+                retries=2,
+                delay_sec=1.0,
             )
             if tok_resp.status_code != 200:
                 return {"platform": "youtube", "status": "queued_retry", "reason": "token_refresh_failed", "title": title}
@@ -222,16 +258,20 @@ class SocialPublisher:
                 },
                 "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
             }
-            with open(video_path, "rb") as vf:
-                up_resp = requests.post(
-                    "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status",
-                    headers={"Authorization": f"Bearer {access_token}"},
-                    files={
-                        "metadata": ("metadata.json", json.dumps(meta_payload), "application/json"),
-                        "video": (os.path.basename(video_path), vf, "video/mp4"),
-                    },
-                    timeout=300,
-                )
+
+            def _send_yt() -> Any:
+                with open(video_path, "rb") as vf:
+                    return requests.post(
+                        "https://www.googleapis.com/upload/youtube/v3/videos?uploadType=multipart&part=snippet,status",
+                        headers={"Authorization": f"Bearer {access_token}"},
+                        files={
+                            "metadata": ("metadata.json", json.dumps(meta_payload), "application/json"),
+                            "video": (os.path.basename(video_path), vf, "video/mp4"),
+                        },
+                        timeout=360,
+                    )
+
+            up_resp = self._post_with_retry(_send_yt, retries=2, delay_sec=2.0)
             if up_resp.status_code in (200, 201):
                 yt_id = up_resp.json().get("id")
                 thumb_uploaded = self._upload_youtube_thumbnail(access_token, str(yt_id or ""), thumb_path)
@@ -249,7 +289,7 @@ class SocialPublisher:
                     "thumbnail_uploaded": thumb_uploaded,
                 }
             return {"platform": "youtube", "status": "queued_retry", "http_status": up_resp.status_code, "title": title}
-        except Exception as exc:
+        except BaseException as exc:
             return {"platform": "youtube", "status": "queued_retry", "error": str(exc), "title": title}
 
     def publish_asset(self, item: Dict[str, Any]) -> Dict[str, Any]:
