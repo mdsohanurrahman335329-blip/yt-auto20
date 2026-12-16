@@ -157,7 +157,7 @@ def _cleanup_temp(config: Dict[str, Any]) -> None:
     work_dir = Path(config.get("project", {}).get("work_dir", "/tmp/docu_work"))
     if work_dir.exists():
         for child in work_dir.iterdir():
-            if child.name == "state":
+            if child.name in ("state", "footage_cache", "ai_thumb_cache", "voice_cache"):
                 continue
             try:
                 if child.is_dir():
@@ -173,13 +173,18 @@ def _run_autonomous_daily_suite(
     key_system: KeySystem,
     drive: DriveManager,
     explicit_topic: Optional[str],
+    llm: Optional[LLMClient] = None,
 ) -> Dict[str, Any]:
-    """Runs 3 Long (8-12 min) + 3 Short videos, metadata/thumbnails, social publish, and retention learning."""
-    long_count = int(os.environ.get("LONG_VIDEOS_PER_DAY", "3") or "3")
-    short_count = int(os.environ.get("SHORT_VIDEOS_PER_DAY", "3") or "3")
+    """Runs per-run Long & Short publishing + retention learning without overloading a single runner."""
+    long_count = max(0, int(os.environ.get("LONG_VIDEOS_PER_RUN", os.environ.get("LONG_VIDEOS_PER_DAY", "1")) or "1"))
+    short_count = max(0, int(os.environ.get("SHORT_VIDEOS_PER_RUN", os.environ.get("SHORT_VIDEOS_PER_DAY", "1")) or "1"))
 
-    suite = AutonomousSuite(config=config, key_manager=key_system)
-    if explicit_topic and explicit_topic.strip():
+    try:
+        suite = AutonomousSuite(config=config, key_manager=key_system, llm_client=llm)
+    except TypeError:
+        suite = AutonomousSuite(config=config, key_manager=key_system)
+
+    if explicit_topic and explicit_topic.strip() and hasattr(suite, "brain"):
         clean_t = explicit_topic.strip()
         suite.brain.pick_highest_retention_topic = lambda seed_index=0, ct=clean_t: {  # type: ignore[method-assign]
             "topic": ct,
@@ -196,7 +201,6 @@ def _run_autonomous_daily_suite(
         short_count=short_count,
     )
 
-    # Upload generated Long & Short assets to Google Drive 'outputs' when available
     for item in (daily_summary.get("long_videos") or []) + (daily_summary.get("short_videos") or []):
         if not isinstance(item, dict):
             continue
@@ -242,7 +246,6 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
     drive = DriveManager(config)
     drive.ensure_workspace()
 
-    # 1. Delete files in 'outputs' older than retention_days (default 3 days)
     deleted_files = drive.cleanup_expired_outputs()
     if deleted_files:
         logger.info("Cleaned up %d expired output files: %s", len(deleted_files), deleted_files)
@@ -345,13 +348,13 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
     except Exception as exc:
         logger.warning("Reserve refill skipped due to error: %s", exc)
 
-    # Run 3 Long + 3 Short autonomous publishing & retention-learning schedule
     try:
         suite_summary = _run_autonomous_daily_suite(
             config=config,
             key_system=key_system,
             drive=drive,
             explicit_topic=topic,
+            llm=llm,
         )
         result_summary["autonomous_suite"] = {
             "long_videos_produced": suite_summary.get("long_videos_produced", 0),
@@ -361,7 +364,6 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
     except Exception as exc:
         logger.warning("Autonomous daily suite skipped/fallback due to error: %s", exc)
 
-    # Sync key health & model report to Google Drive before temp cleanup
     _sync_key_reports_to_drive(key_system=key_system, drive=drive, config=config)
 
     _cleanup_temp(config)
