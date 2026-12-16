@@ -2,8 +2,11 @@ name: yt-auto20 Automated Documentary Pipeline
 
 on:
   schedule:
-    # Runs every day at 04:00 UTC (10:00 AM Bangladesh / +06:00)
+    # Runs 3 times daily (UTC) to keep each job fast, light, and reliable:
+    # 04:00 UTC (10:00 AM BDT), 12:00 UTC (06:00 PM BDT), 18:00 UTC (12:00 AM BDT)
     - cron: "0 4 * * *"
+    - cron: "0 12 * * *"
+    - cron: "0 18 * * *"
   workflow_dispatch:
     inputs:
       topic:
@@ -21,7 +24,7 @@ concurrency:
 jobs:
   produce:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 150
 
     steps:
       - name: Checkout repository
@@ -33,10 +36,23 @@ jobs:
           python-version: "3.11"
           cache: "pip"
 
-      - name: Install system dependencies (ffmpeg & fonts)
+      - name: Cache media & AI thumbnail assets
+        uses: actions/cache@v4
+        with:
+          path: |
+            /tmp/docu_work/footage_cache
+            /tmp/docu_work/ai_thumb_cache
+            /tmp/docu_work/voice_cache
+          key: yt-auto20-media-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            yt-auto20-media-${{ runner.os }}-
+
+      - name: Install system dependencies (ffmpeg, ffprobe & fonts)
         run: |
-          sudo apt-get update
+          sudo apt-get update -y
           sudo apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core
+          ffmpeg -version | head -n 1
+          ffprobe -version | head -n 1
 
       - name: Install Python dependencies
         run: |
@@ -50,12 +66,24 @@ jobs:
           OPENROUTER_API_KEYS: ${{ secrets.OPENROUTER_API_KEYS }}
           PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
           PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          THUMBNAIL_IMAGE_API_KEY: ${{ secrets.THUMBNAIL_IMAGE_API_KEY }}
+          THUMBNAIL_IMAGE_API_URL: ${{ secrets.THUMBNAIL_IMAGE_API_URL }}
+          THUMBNAIL_IMAGE_MODEL: ${{ secrets.THUMBNAIL_IMAGE_MODEL }}
           GOOGLE_OAUTH_TOKEN_JSON: ${{ secrets.GOOGLE_OAUTH_TOKEN_JSON }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
           PYTHONUNBUFFERED: "1"
         run: |
+          mkdir -p /tmp/docu_work
           if [ -n "${{ inputs.topic }}" ]; then
             python main.py --topic "${{ inputs.topic }}"
           else
             python main.py
           fi
+
+      - name: Clean temporary render artifacts while keeping caches
+        if: always()
+        run: |
+          rm -rf /tmp/docu_work/build/frames /tmp/docu_work/render_tmp /tmp/docu_work/*.mp4 || true
+          df -h || true
