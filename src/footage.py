@@ -7,7 +7,7 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote
 
 try:
@@ -37,13 +37,13 @@ class FootageFetcher:
 
         self.min_width = int(f_cfg.get("min_width") or 1280)
         self.min_height = int(f_cfg.get("min_height") or 720)
-        self.per_source_limit = int(f_cfg.get("per_source_limit") or 5)
-        self.timeout_seconds = int(f_cfg.get("timeout_seconds") or 20)
+        self.per_source_limit = max(1, min(6, int(f_cfg.get("per_source_limit") or 2)))
+        self.timeout_seconds = max(5, min(30, int(f_cfg.get("timeout_seconds") or 12)))
         self.prefer_landscape = bool(f_cfg.get("prefer_landscape", True))
-        self.search_all_sources_first_match = bool(f_cfg.get("search_all_sources_first_match", True))
+        self.search_all_sources_first_match = bool(f_cfg.get("search_all_sources_first_match", False))
         self.sources: List[str] = [
             str(s).strip().lower()
-            for s in (f_cfg.get("sources") or ["pexels", "pixabay", "nasa", "wikimedia", "internet_archive"])
+            for s in (f_cfg.get("sources") or ["pixabay", "pexels", "nasa", "wikimedia", "internet_archive"])
             if str(s).strip()
         ]
 
@@ -52,6 +52,8 @@ class FootageFetcher:
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.used_urls: Set[str] = set()
         self.used_paths: Set[str] = set()
+        self._query_cache: Dict[Tuple[str, str, str], List[Tuple[str, str]]] = {}
+        self._failed_urls: Set[str] = set()
 
     @staticmethod
     def sanitize_query(query: str) -> str:
@@ -89,22 +91,23 @@ class FootageFetcher:
         for fb in fallback_queries or []:
             _add(str(fb))
 
-        for bf in BROAD_FALLBACK_QUERIES:
+        for bf in BROAD_FALLBACK_QUERIES[:3]:
             _add(bf)
 
         return candidates
 
     def _download_media(self, url: str, ext: str, label: str) -> Optional[str]:
-        if not url or url in self.used_urls or requests is None:
+        if not url or url in self.used_urls or url in self._failed_urls or requests is None:
             return None
         digest = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
         safe_ext = ext if ext.startswith(".") else f".{ext}"
         out_path = self.cache_dir / f"{label}_{digest}{safe_ext}"
-        if out_path.exists() and out_path.stat().st_size > 1024:
+        if out_path.exists() and out_path.stat().st_size > 2048:
             self.used_urls.add(url)
             self.used_paths.add(str(out_path))
             return str(out_path)
 
+        max_bytes = 35 * 1024 * 1024 if safe_ext == ".mp4" else 15 * 1024 * 1024
         try:
             resp = requests.get(
                 url,
@@ -113,6 +116,7 @@ class FootageFetcher:
                 stream=True,
             )
             if resp.status_code != 200:
+                self._failed_urls.add(url)
                 return None
             total_bytes = 0
             with open(out_path, "wb") as f:
@@ -120,10 +124,11 @@ class FootageFetcher:
                     if chunk:
                         f.write(chunk)
                         total_bytes += len(chunk)
-                        if total_bytes > 80 * 1024 * 1024:
+                        if total_bytes > max_bytes:
                             break
-            if total_bytes < 1024:
+            if total_bytes < 2048:
                 out_path.unlink(missing_ok=True)
+                self._failed_urls.add(url)
                 return None
             self.used_urls.add(url)
             self.used_paths.add(str(out_path))
@@ -131,9 +136,10 @@ class FootageFetcher:
         except Exception as exc:
             logger.debug("Download failed for %s (%s): %s", url, label, exc)
             out_path.unlink(missing_ok=True)
+            self._failed_urls.add(url)
             return None
 
-    def _search_pexels(self, query: str, media_type: str) -> List[tuple[str, str]]:
+    def _search_pexels(self, query: str, media_type: str) -> List[Tuple[str, str]]:
         api_key = (os.environ.get("PEXELS_API_KEY") or os.environ.get("PIXELS_API_KEY") or "").strip()
         if not api_key or requests is None:
             return []
@@ -147,7 +153,7 @@ class FootageFetcher:
                 )
                 if r.status_code != 200:
                     return []
-                results: List[tuple[str, str]] = []
+                results: List[Tuple[str, str]] = []
                 for vid in (r.json().get("videos") or []):
                     w = int(vid.get("width") or 0)
                     h = int(vid.get("height") or 0)
@@ -155,12 +161,14 @@ class FootageFetcher:
                         continue
                     files = vid.get("video_files") or []
                     best_url = ""
-                    best_w = 0
+                    best_score = -1
                     for vf in files:
                         link = str(vf.get("link") or "")
                         vw = int(vf.get("width") or 0)
-                        if link and vw >= best_w:
-                            best_w = vw
+                        # Prefer HD (1280-1920px wide) to avoid huge 4K downloads in CI
+                        score = vw if vw <= 1920 else 1920 - (vw - 1920)
+                        if link and score > best_score:
+                            best_score = score
                             best_url = link
                     if best_url:
                         results.append((best_url, ".mp4"))
@@ -187,7 +195,7 @@ class FootageFetcher:
         except Exception:
             return []
 
-    def _search_pixabay(self, query: str, media_type: str) -> List[tuple[str, str]]:
+    def _search_pixabay(self, query: str, media_type: str) -> List[Tuple[str, str]]:
         api_key = (os.environ.get("PIXABAY_API_KEY") or "").strip()
         if not api_key or requests is None:
             return []
@@ -199,10 +207,10 @@ class FootageFetcher:
                 )
                 if r.status_code != 200:
                     return []
-                out: List[tuple[str, str]] = []
+                out: List[Tuple[str, str]] = []
                 for hit in (r.json().get("hits") or []):
                     vids = hit.get("videos") or {}
-                    for size_key in ("large", "medium", "small"):
+                    for size_key in ("medium", "large", "small"):
                         info = vids.get(size_key) or {}
                         url = str(info.get("url") or "")
                         w = int(info.get("width") or 0)
@@ -231,31 +239,30 @@ class FootageFetcher:
         except Exception:
             return []
 
-    def _search_nasa(self, query: str, media_type: str) -> List[tuple[str, str]]:
-        if requests is None:
+    def _search_nasa(self, query: str, media_type: str) -> List[Tuple[str, str]]:
+        if requests is None or media_type != "image":
             return []
         try:
-            m_type = "video" if media_type == "video" else "image"
             r = requests.get(
-                f"https://images-api.nasa.gov/search?q={quote(query)}&media_type={m_type}",
+                f"https://images-api.nasa.gov/search?q={quote(query)}&media_type=image",
                 timeout=self.timeout_seconds,
             )
             if r.status_code != 200:
                 return []
             items = (((r.json().get("collection") or {}).get("items")) or [])[: self.per_source_limit]
-            out: List[tuple[str, str]] = []
+            out: List[Tuple[str, str]] = []
             for item in items:
                 links = item.get("links") or []
                 for lk in links:
                     href = str(lk.get("href") or "")
-                    if href and href.lower().endswith((".jpg", ".jpeg", ".png")) and media_type == "image":
+                    if href and href.lower().endswith((".jpg", ".jpeg", ".png")):
                         out.append((href, ".jpg"))
                         break
             return out
         except Exception:
             return []
 
-    def _search_wikimedia(self, query: str, media_type: str) -> List[tuple[str, str]]:
+    def _search_wikimedia(self, query: str, media_type: str) -> List[Tuple[str, str]]:
         if requests is None or media_type == "video":
             return []
         try:
@@ -277,7 +284,7 @@ class FootageFetcher:
             if r.status_code != 200:
                 return []
             pages = ((r.json().get("query") or {}).get("pages")) or {}
-            out: List[tuple[str, str]] = []
+            out: List[Tuple[str, str]] = []
             for page in pages.values():
                 if not isinstance(page, dict):
                     continue
@@ -294,16 +301,24 @@ class FootageFetcher:
         except Exception:
             return []
 
-    def _search_source(self, source: str, query: str, media_type: str) -> List[tuple[str, str]]:
+    def _search_source(self, source: str, query: str, media_type: str) -> List[Tuple[str, str]]:
+        cache_key = (source, media_type, query.lower())
+        if cache_key in self._query_cache:
+            return self._query_cache[cache_key]
+
         if source == "pexels":
-            return self._search_pexels(query, media_type)
-        if source == "pixabay":
-            return self._search_pixabay(query, media_type)
-        if source == "nasa":
-            return self._search_nasa(query, media_type)
-        if source == "wikimedia":
-            return self._search_wikimedia(query, media_type)
-        return []
+            res = self._search_pexels(query, media_type)
+        elif source == "pixabay":
+            res = self._search_pixabay(query, media_type)
+        elif source == "nasa":
+            res = self._search_nasa(query, media_type)
+        elif source == "wikimedia":
+            res = self._search_wikimedia(query, media_type)
+        else:
+            res = []
+
+        self._query_cache[cache_key] = res
+        return res
 
     def fetch_media(
         self,
@@ -315,9 +330,14 @@ class FootageFetcher:
         candidates = self._build_query_candidates(query, fallback_queries=fallback_queries)
         for q in candidates:
             for src in self.sources:
+                cache_key = (src, media_type, self.sanitize_query(q).lower())
+                already_cached = cache_key in self._query_cache
                 hits = self._search_source(src, q, media_type)
-                logger.info("Source '%s' returned %d valid %s items for '%s'", src, len(hits), media_type, q)
+                if not already_cached:
+                    logger.info("Source '%s' returned %d valid %s items for '%s'", src, len(hits), media_type, q)
                 for url, ext in hits:
+                    if url in self.used_urls or url in self._failed_urls:
+                        continue
                     local_file = self._download_media(url, ext=ext, label=src)
                     if local_file:
                         if self.search_all_sources_first_match:
