@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 HIGH_RETENTION_ARCHETYPES: List[Dict[str, Any]] = [
     {
         "archetype": "hidden_mechanism_scale",
+        "hook_style": "scale_shock",
         "title_pattern": "Why {subject} Breaks Once It Passes {threshold} (And What Nobody Notices)",
         "hook_line": "In the first 4 seconds, look at what happens when {subject} crosses {threshold}—almost everyone misreads the curve.",
         "visual_style": "math_visual",
@@ -20,6 +21,7 @@ HIGH_RETENTION_ARCHETYPES: List[Dict[str, Any]] = [
     },
     {
         "archetype": "counterintuitive_cause_effect",
+        "hook_style": "curiosity_gap",
         "title_pattern": "The Quiet Bottleneck Behind {subject} That Changes Everything",
         "hook_line": "Most explanations of {subject} blame the obvious part—while the real choke point sits hidden in plain sight.",
         "visual_style": "board_sketch",
@@ -28,6 +30,7 @@ HIGH_RETENTION_ARCHETYPES: List[Dict[str, Any]] = [
     },
     {
         "archetype": "geography_and_corridor",
+        "hook_style": "high_tension",
         "title_pattern": "How One Narrow Corridor Controls {subject} Across the Map",
         "hook_line": "Zoom into this single geographic corridor and watch how {subject} becomes a high-stakes survival game.",
         "visual_style": "live_route_map",
@@ -36,6 +39,7 @@ HIGH_RETENTION_ARCHETYPES: List[Dict[str, Any]] = [
     },
     {
         "archetype": "near_collapse_turning_point",
+        "hook_style": "high_tension",
         "title_pattern": "Inside the Moment {subject} Almost Collapsed—And How It Survived",
         "hook_line": "One small miscalculation pushed {subject} to the edge—here is the exact chain reaction that followed.",
         "visual_style": "parallax_25d",
@@ -44,6 +48,7 @@ HIGH_RETENTION_ARCHETYPES: List[Dict[str, Any]] = [
     },
     {
         "archetype": "precision_engineering_secret",
+        "hook_style": "curiosity_gap",
         "title_pattern": "How {subject} Works Under Extreme Pressure Without Failing",
         "hook_line": "At extreme pressure, ordinary materials fail fast—watch how {subject} holds together millimeter by millimeter.",
         "visual_style": "render_3d",
@@ -61,6 +66,10 @@ CURIOSITY_SUBJECTS: List[Tuple[str, str, str]] = [
     ("Grid Frequency & Blackout Cascades", "0.2 hertz", "high voltage power grid substation"),
     ("Port Chokepoints & Maritime Routes", "a single canal blockage", "container ship strait aerial"),
     ("Semiconductor Lithography Tolerance", "a few nanometers", "cleanroom silicon wafer microchip"),
+    ("Desalination Membrane Backpressure", "60 bar osmotic push", "water treatment plant industrial"),
+    ("High-Speed Rail Aerodynamic Drag", "350 km/h tunnel pressure", "high speed train railway track"),
+    ("Data Center Thermal Density", "100 kilowatts per rack", "server room data center hardware"),
+    ("Hydroelectric Dam Head Pressure", "200 meters of water column", "hydroelectric dam reservoir water"),
 ]
 
 
@@ -113,7 +122,15 @@ class RetentionBrain:
 
     def save(self) -> None:
         self.state["updated_at"] = datetime.now(timezone.utc).isoformat()
-        self.memory_path.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            tmp_path = self.memory_path.with_suffix(".json.tmp")
+            tmp_path.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp_path.replace(self.memory_path)
+        except Exception:
+            try:
+                self.memory_path.write_text(json.dumps(self.state, ensure_ascii=False, indent=2), encoding="utf-8")
+            except Exception:
+                pass
 
     def mark_topic_used(self, topic: str) -> None:
         clean = " ".join(str(topic or "").split()).strip()
@@ -122,7 +139,7 @@ class RetentionBrain:
         used = list(self.state.get("published_topics") or [])
         if clean.lower() not in {u.lower() for u in used}:
             used.append(clean)
-        self.state["published_topics"] = used[-400:]
+        self.state["published_topics"] = used[-500:]
         self.save()
 
     def is_topic_used(self, topic: str) -> bool:
@@ -220,6 +237,7 @@ class RetentionBrain:
                     "title": title[:95],
                     "hook": hook,
                     "visual_style": arch["visual_style"],
+                    "hook_style": arch.get("hook_style", "high_tension"),
                     "footage_query": query,
                     "archetype": arch["archetype"],
                     "predicted_retention_score": round(
@@ -231,12 +249,15 @@ class RetentionBrain:
         idx = len(self.state.get("published_topics") or []) + seed_index + 1
         arch = ranked_archetypes[idx % len(ranked_archetypes)]
         subj, thresh, q = CURIOSITY_SUBJECTS[idx % len(CURIOSITY_SUBJECTS)]
-        topic = f"{subj} Deep Dive #{idx} ({thresh})"
+        angles = ["Failure Modes", "Cost Curve", "System Limits", "Hidden Trade-Offs"]
+        angle = angles[idx % len(angles)]
+        topic = f"{subj} ({angle}): {thresh.capitalize()}"
         return {
             "topic": topic,
             "title": arch["title_pattern"].format(subject=subj, threshold=thresh)[:95],
             "hook": arch["hook_line"].format(subject=subj, threshold=thresh),
             "visual_style": arch["visual_style"],
+            "hook_style": arch.get("hook_style", "high_tension"),
             "footage_query": q,
             "archetype": arch["archetype"],
             "predicted_retention_score": 88.0,
