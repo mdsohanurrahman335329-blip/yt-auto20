@@ -26,9 +26,9 @@ DEFAULT_GROQ_MODELS = [
     "llama-3.1-8b-instant",
 ]
 DEFAULT_OPENROUTER_MODELS = [
+    "openrouter/free",
     "meta-llama/llama-3.3-70b-instruct:free",
     "google/gemma-3-27b-it:free",
-    "mistralai/mistral-7b-instruct:free",
 ]
 
 
@@ -129,11 +129,12 @@ def _build_structured_fallback_plan(
     topic: str,
     target_duration_seconds: int = 600,
     scene_count: int = 18,
+    target_sec: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Generate a rich, cohesive 8-12 minute show-don't-tell plan even if all LLMs fail or hit quota."""
+    effective_duration = int(target_sec if target_sec is not None else target_duration_seconds)
     total_scenes = max(12, min(26, scene_count))
-    per_scene_sec = max(22, int(round(target_duration_seconds / total_scenes)))
-    # ~2.3 words per second in English narration
+    per_scene_sec = max(22, int(round(effective_duration / total_scenes)))
     words_per_scene = max(48, int(round(per_scene_sec * 2.3)))
 
     stages = [
@@ -157,7 +158,6 @@ def _build_structured_fallback_plan(
             f"Each measurable shift compounds into the next stage, creating visible results across the broader system.",
         ]
         narration = " ".join(narration_sentences)
-        # Adjust word count smoothly near target words_per_scene
         words = narration.split()
         while len(words) < words_per_scene:
             words.extend(
@@ -193,7 +193,7 @@ def _build_structured_fallback_plan(
     return {
         "title": f"{topic}: What the Evidence Actually Shows",
         "topic": topic,
-        "target_duration_seconds": target_duration_seconds,
+        "target_duration_seconds": effective_duration,
         "scenes": scenes,
         "thumbnail_prompt": f"High-contrast documentary visual for {topic}, bold clean typography, dramatic lighting",
         "source": "structured_documentary_planner",
@@ -257,7 +257,6 @@ class LLMClient:
     def _call_gemini(self, api_key: str, system_prompt: str, user_prompt: str) -> tuple[str, Optional[int]]:
         if requests is None:
             raise RuntimeError("requests package not installed")
-        last_status: Optional[int] = None
         last_err = "Gemini request failed"
         for model in DEFAULT_GEMINI_MODELS:
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
@@ -266,7 +265,6 @@ class LLMClient:
                 "generationConfig": {"temperature": 0.65, "maxOutputTokens": 8192},
             }
             resp = requests.post(url, json=payload, timeout=45)
-            last_status = resp.status_code
             if resp.status_code == 200:
                 data = resp.json()
                 candidates = data.get("candidates") or []
@@ -275,8 +273,8 @@ class LLMClient:
                     text = "".join(str(p.get("text") or "") for p in parts if isinstance(p, dict)).strip()
                     if text:
                         return text, 200
-            if resp.status_code in (429, 403):
-                last_err = f"Gemini {model} quota/auth status {resp.status_code}"
+            if resp.status_code in (429, 403, 404):
+                last_err = f"Gemini {model} status {resp.status_code}"
                 continue
             last_err = f"Gemini {model} HTTP {resp.status_code}: {resp.text[:200]}"
         raise RuntimeError(last_err)
@@ -295,7 +293,6 @@ class LLMClient:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
-        last_status: Optional[int] = None
         last_err = f"Provider request to {endpoint} failed"
         for model in models:
             payload = {
@@ -308,7 +305,6 @@ class LLMClient:
                 ],
             }
             resp = requests.post(endpoint, headers=headers, json=payload, timeout=45)
-            last_status = resp.status_code
             if resp.status_code == 200:
                 data = resp.json()
                 choices = data.get("choices") or []
@@ -316,8 +312,8 @@ class LLMClient:
                     content = ((choices[0].get("message") or {}).get("content") or "").strip()
                     if content:
                         return content, 200
-            if resp.status_code in (429, 402, 403):
-                last_err = f"Model {model} quota/status {resp.status_code}"
+            if resp.status_code in (429, 402, 403, 404):
+                last_err = f"Model {model} status {resp.status_code}"
                 continue
             last_err = f"Model {model} HTTP {resp.status_code}: {resp.text[:200]}"
         raise RuntimeError(last_err)
@@ -379,7 +375,11 @@ class LLMClient:
         raise RuntimeError(f"All LLM providers failed: {' | '.join(errors[-4:])}")
 
     def _normalize_plan(self, raw_obj: Any, topic: str, target_sec: int, scene_count: int) -> Dict[str, Any]:
-        base_fallback = _build_structured_fallback_plan(topic, target_sec, scene_count)
+        base_fallback = _build_structured_fallback_plan(
+            topic=topic,
+            target_duration_seconds=target_sec,
+            scene_count=scene_count,
+        )
         if not isinstance(raw_obj, dict):
             return base_fallback
 
@@ -409,7 +409,6 @@ class LLMClient:
                 v_type = base_fallback["scenes"][(idx - 1) % len(base_fallback["scenes"])]["visual_type"]
 
             raw_query = " ".join(str(sc.get("footage_query") or sc.get("visual_query") or "").split()).strip()
-            # Clean overly synthetic 3D/model/render jargon so stock APIs find real scenes
             cleaned_query = re.sub(
                 r"\b(3d|2\.5d|model|rotation|animation|animated|rendering|render|cgi)\b",
                 " ",
@@ -490,7 +489,6 @@ class LLMClient:
                 }
             )
 
-        # Ensure enough total narration for an 8-12 minute documentary (~1,250+ words)
         min_words = max(1150, int(target_sec * 1.9))
         idx_cycle = 0
         while total_words < min_words and normalized_scenes:
@@ -546,4 +544,8 @@ class LLMClient:
             return self._normalize_plan(parsed, topic=topic, target_sec=target_sec, scene_count=scene_count)
         except Exception as exc:
             logger.warning("Falling back to structured documentary planner for '%s': %s", topic, exc)
-            return _build_structured_fallback_plan(topic=topic, target_sec=target_sec, scene_count=scene_count)
+            return _build_structured_fallback_plan(
+                topic=topic,
+                target_duration_seconds=target_sec,
+                scene_count=scene_count,
+            )
