@@ -80,7 +80,6 @@ def discover_live_models(
     provider = provider.lower().strip()
     fallback = list(DEFAULT_MODELS.get(provider, []))
 
-    # 1. Check fresh cache first to avoid unnecessary API calls
     if cache_path and cache_path.exists():
         try:
             cached = json.loads(cache_path.read_text(encoding="utf-8"))
@@ -221,7 +220,7 @@ class KeySlot:
         ts = time.time() if now is None else now
         return max(0, int(self.cooldown_until - ts))
 
-    def record_success(self, latency_ms: float) -> None:
+    def record_success(self, latency_ms: float = 0.0) -> None:
         self.success_count += 1
         self.consecutive_failures = 0
         self.cooldown_until = 0.0
@@ -229,10 +228,11 @@ class KeySlot:
         self.last_error_reason = ""
         self.last_success_at = datetime.now(timezone.utc).isoformat()
         self.health_score = min(100.0, self.health_score + 5.0)
-        if self.avg_latency_ms is None:
-            self.avg_latency_ms = round(latency_ms, 1)
-        else:
-            self.avg_latency_ms = round((self.avg_latency_ms * 0.7) + (latency_ms * 0.3), 1)
+        if latency_ms > 0:
+            if self.avg_latency_ms is None:
+                self.avg_latency_ms = round(latency_ms, 1)
+            else:
+                self.avg_latency_ms = round((self.avg_latency_ms * 0.7) + (latency_ms * 0.3), 1)
 
     @staticmethod
     def classify_error(exc: Exception) -> Tuple[str, str, bool]:
@@ -388,6 +388,29 @@ class KeySystem:
         cooling.sort(key=lambda s: s.remaining_cooldown(now))
         return available + cooling
 
+    def iter_candidate_keys(self, preferred_providers: Optional[List[str]] = None) -> List[KeySlot]:
+        order = [p.lower().strip() for p in (preferred_providers or self.failover_order)]
+        candidates: List[KeySlot] = []
+        now = time.time()
+        for prov in order:
+            for slot in self.slots_by_provider.get(prov) or []:
+                if slot.is_available(now):
+                    candidates.append(slot)
+        return candidates
+
+    def mark_success(self, slot: KeySlot, latency_ms: float = 0.0) -> None:
+        slot.record_success(latency_ms=latency_ms)
+
+    def mark_failure(
+        self,
+        slot: KeySlot,
+        is_quota_or_auth: Optional[bool] = None,
+        custom_cooldown: Optional[float] = None,
+        error: Any = "",
+    ) -> None:
+        exc = error if isinstance(error, Exception) else RuntimeError(str(error or "request_failed"))
+        slot.record_failure(exc, logger=self.logger)
+
     def execute_with_failover(
         self,
         invoke_fn: Callable[[str, str, str], Any],
@@ -397,10 +420,6 @@ class KeySystem:
         min_gap_seconds: float = 0.35,
         fallback_fn: Optional[Callable[[], Any]] = None,
     ) -> Tuple[Any, Dict[str, Any]]:
-        """
-        Quota-conscious failover across providers, keys, and live models.
-        Avoids wasting quota by switching keys immediately on errors and capping attempts.
-        """
         order = preferred_providers or self.failover_order
         attempts: List[Dict[str, Any]] = []
         last_error: Optional[str] = None
@@ -498,7 +517,6 @@ class KeySystem:
         return issues
 
     def build_status_report(self) -> Tuple[Dict[str, Any], str]:
-        """Build JSON-serializable report dict and human-readable Markdown report (masked keys only)."""
         generated_at = datetime.now(timezone.utc).isoformat()
         all_slots: List[Dict[str, Any]] = []
         for provider in self.failover_order + [p for p in self.slots_by_provider if p not in self.failover_order]:
@@ -565,10 +583,6 @@ class KeySystem:
         root_folder_id: str,
         report_folder_name: str = "key_reports",
     ) -> Optional[str]:
-        """
-        Ensure `key_reports` folder exists under `root_folder_id` (using drive.file compatible calls)
-        and upload/update `key_status.json` and `key_report.md`.
-        """
         if not drive_service or not root_folder_id:
             return None
 
@@ -625,3 +639,6 @@ class KeySystem:
             if self.logger:
                 self.logger.warning(f"Failed to sync key health report to Drive: {exc}")
             return None
+
+
+KeyManager = KeySystem
