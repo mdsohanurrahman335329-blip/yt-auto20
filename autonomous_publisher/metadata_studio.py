@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 try:
     from PIL import Image, ImageDraw, ImageFont
@@ -13,6 +13,21 @@ except Exception:
     Image = None  # type: ignore
     ImageDraw = None  # type: ignore
     ImageFont = None  # type: ignore
+
+try:
+    from autonomous_publisher.fb_seo import generate_facebook_metadata
+except Exception:
+    generate_facebook_metadata = None  # type: ignore
+
+try:
+    from autonomous_publisher.yt_seo import generate_youtube_metadata
+except Exception:
+    generate_youtube_metadata = None  # type: ignore
+
+try:
+    from autonomous_publisher.thumbnail import ThumbnailEngine
+except Exception:
+    ThumbnailEngine = None  # type: ignore
 
 
 def _load_font(size: int) -> Any:
@@ -50,6 +65,11 @@ def _clean_keywords(text: str) -> List[str]:
 class MetadataAndThumbnailStudio:
     """Generates platform-ready titles, descriptions, tags, and thumbnails for Long and Short videos."""
 
+    def __init__(self, config: Optional[Dict[str, Any]] = None, llm_client: Any = None) -> None:
+        self.config: Dict[str, Any] = config or {}
+        self.llm_client = llm_client
+        self.thumb_engine = ThumbnailEngine(config=self.config) if ThumbnailEngine is not None else None
+
     def build_package(
         self,
         plan: Dict[str, Any],
@@ -60,17 +80,19 @@ class MetadataAndThumbnailStudio:
         base_title = str(plan.get("title") or topic).strip()
         kw_list = _clean_keywords(f"{topic} {base_title}")
         primary_kw = " ".join(kw_list[:3]) if kw_list else "documentary science"
+        is_short = str(format_type or "long").strip().lower() == "short"
+        hook_style = str(plan.get("hook_style") or "high_tension")
 
-        if format_type == "short":
-            title = f"{primary_kw.title()} Explained in 45s #{slot_index}"[:95]
-            tags = (kw_list[:8] + ["shorts", "documentary", "explained", "science", "facts"])[:15]
-            description = (
-                f"{title}\n\n"
+        if is_short:
+            fallback_title = f"{primary_kw.title()} Explained in 45s #{slot_index}"[:95]
+            fallback_tags = (kw_list[:8] + ["shorts", "documentary", "explained", "science", "facts"])[:15]
+            fallback_desc = (
+                f"{fallback_title}\n\n"
                 f"Watch the visual breakdown of {topic}—built to show the exact cause and effect in seconds.\n\n"
                 f"#Shorts #{''.join(kw_list[:2]).title()} #Documentary #Science #Explained"
             )
         else:
-            title = base_title if len(base_title) <= 92 else f"{base_title[:88]}..."
+            fallback_title = base_title if len(base_title) <= 92 else f"{base_title[:88]}..."
             scenes = list(plan.get("scenes") or [])
             chapters: List[str] = ["00:00 Hook & Core Mystery"]
             cur_sec = 0
@@ -83,7 +105,7 @@ class MetadataAndThumbnailStudio:
                     chapters.append(f"{mm:02d}:{ss:02d} {stage_lbl}")
                 cur_sec += dur
 
-            tags = (
+            fallback_tags = (
                 kw_list[:10]
                 + [
                     "documentary",
@@ -94,21 +116,65 @@ class MetadataAndThumbnailStudio:
                 ]
             )[:18]
 
-            description = (
-                f"{title}\n\n"
+            fallback_desc = (
+                f"{fallback_title}\n\n"
                 f"An in-depth visual documentary exploring {topic}. Every scene pairs clear narration "
                 f"with real-world footage, diagrams, and quantitative scale so you can see how the system works.\n\n"
                 "Chapters:\n"
                 + "\n".join(chapters)
                 + "\n\n"
-                + " ".join(f"#{t}" for t in tags[:6])
+                + " ".join(f"#{t}" for t in fallback_tags[:6])
             )
 
+        yt_meta: Dict[str, Any] = {
+            "platform": "youtube",
+            "format": "short" if is_short else "long",
+            "title": fallback_title,
+            "description": fallback_desc,
+            "tags": fallback_tags,
+        }
+        if callable(generate_youtube_metadata):
+            try:
+                generated_yt = generate_youtube_metadata(
+                    topic=topic,
+                    plan=plan,
+                    llm_client=self.llm_client,
+                    is_short=is_short,
+                    hook_style=hook_style,
+                )
+                if isinstance(generated_yt, dict) and generated_yt.get("title"):
+                    yt_meta = generated_yt
+            except Exception:
+                pass
+
+        fb_meta: Dict[str, Any] = {
+            "platform": "facebook",
+            "format": "reel" if is_short else "video",
+            "title": fallback_title[:95],
+            "description": fallback_desc[:1950],
+            "tags": fallback_tags[:12],
+        }
+        if callable(generate_facebook_metadata):
+            try:
+                generated_fb = generate_facebook_metadata(
+                    topic=topic,
+                    plan=plan,
+                    llm_client=self.llm_client,
+                    is_reel=is_short,
+                    hook_style=hook_style,
+                )
+                if isinstance(generated_fb, dict) and generated_fb.get("title"):
+                    fb_meta = generated_fb
+            except Exception:
+                pass
+
         return {
-            "title": title,
-            "description": description,
-            "tags": tags,
+            "title": str(yt_meta.get("title") or fallback_title),
+            "description": str(yt_meta.get("description") or fallback_desc),
+            "tags": list(yt_meta.get("tags") or fallback_tags),
             "primary_keyword": primary_kw,
+            "yt_metadata": yt_meta,
+            "fb_metadata": fb_meta,
         }
 
     def render_thumbnail(
@@ -117,21 +183,40 @@ class MetadataAndThumbnailStudio:
         out_path: Path,
         format_type: str = "long",
         badge_text: str = "SHOW DON'T TELL",
+        plan: Optional[Dict[str, Any]] = None,
+        platform: str = "youtube",
     ) -> str:
         out_path = Path(out_path)
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        is_short = str(format_type or "long").strip().lower() == "short"
+
+        if self.thumb_engine is not None and not is_short:
+            try:
+                built = self.thumb_engine.generate_thumbnail(
+                    topic=str(title_text or "Documentary Breakdown"),
+                    out_path=str(out_path),
+                    plan=plan,
+                    platform=platform,
+                    is_short=False,
+                    hook_style=str((plan or {}).get("hook_style") or "high_tension"),
+                )
+                if built and os.path.exists(built) and os.path.getsize(built) > 4096:
+                    return built
+            except Exception:
+                pass
+
         if Image is None or ImageDraw is None:
             return ""
 
-        w, h = (1080, 1920) if format_type == "short" else (1280, 720)
+        w, h = (1080, 1920) if is_short else (1280, 720)
         img = Image.new("RGB", (w, h), color=(11, 17, 30))
         draw = ImageDraw.Draw(img)
 
         draw.rectangle([28, 28, w - 28, h - 28], outline=(245, 158, 11), width=6)
         draw.rectangle([60, 64, 430, 118], fill=(239, 68, 68))
 
-        badge_font = _load_font(26 if format_type == "long" else 30)
-        headline_font = _load_font(56 if format_type == "long" else 64)
+        badge_font = _load_font(26 if not is_short else 30)
+        headline_font = _load_font(56 if not is_short else 64)
         sub_font = _load_font(28)
 
         draw.text((78, 76), badge_text[:24], fill=(255, 255, 255), font=badge_font)
@@ -142,7 +227,7 @@ class MetadataAndThumbnailStudio:
 
         lines: List[str] = []
         cur = ""
-        max_chars = 16 if format_type == "long" else 12
+        max_chars = 16 if not is_short else 12
         for wr in punch.split():
             cand = f"{cur} {wr}".strip()
             if len(cand) <= max_chars:
@@ -154,10 +239,10 @@ class MetadataAndThumbnailStudio:
         if cur:
             lines.append(cur)
 
-        y_top = 185 if format_type == "long" else 420
+        y_top = 185 if not is_short else 420
         for ln in lines[:4]:
             draw.text((68, y_top), ln, fill=(250, 204, 21), font=headline_font)
-            y_top += 76 if format_type == "long" else 84
+            y_top += 76 if not is_short else 84
 
         draw.text(
             (68, h - 105),
