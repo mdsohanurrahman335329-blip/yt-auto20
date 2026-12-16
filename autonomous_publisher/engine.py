@@ -1,4 +1,4 @@
-"""Top-level autonomous orchestrator for 3 Long + 3 Short daily videos + retention self-tuning."""
+"""Top-level autonomous orchestrator for Long + Short daily videos + retention self-tuning."""
 
 from __future__ import annotations
 
@@ -24,24 +24,33 @@ class AutonomousSuite:
     """
     Fully autonomous daily publisher:
     - Picks highest-retention topics & formats
-    - Produces 3 Long videos (8-12 min) + 3 Shorts per day
+    - Produces Long videos (8-12 min) + Shorts across daily runs
     - Generates SEO title, description, tags, and custom thumbnail for each item
     - Publishes to YouTube & Facebook Page (with staged outbox fallback)
     - Diagnoses viewer drop-off & adapts rules for future videos automatically
     """
 
-    def __init__(self, config: Optional[Dict[str, Any]] = None, key_manager: Any = None) -> None:
+    def __init__(
+        self,
+        config: Optional[Dict[str, Any]] = None,
+        key_manager: Any = None,
+        llm_client: Any = None,
+    ) -> None:
         self.config: Dict[str, Any] = config or {}
         p_cfg = self.config.get("project") if isinstance(self.config.get("project"), dict) else {}
         self.work_dir = Path(str(p_cfg.get("work_dir") or "/tmp/docu_work"))
         self.state_dir = self.work_dir / "state"
         self.state_dir.mkdir(parents=True, exist_ok=True)
 
+        self.llm = (
+            llm_client
+            if llm_client is not None
+            else (LLMClient(self.config, key_manager=key_manager) if LLMClient is not None else None)
+        )
         self.brain = RetentionBrain(self.state_dir)
-        self.studio = MetadataAndThumbnailStudio()
+        self.studio = MetadataAndThumbnailStudio(config=self.config, llm_client=self.llm)
         self.factory = MediaFactory(self.config, self.work_dir, self.brain, self.studio)
-        self.publisher = SocialPublisher(self.config, self.state_dir / "publish_queue")
-        self.llm = LLMClient(self.config, key_manager=key_manager) if LLMClient is not None else None
+        self.publisher = SocialPublisher(self.config, self.state_dir / "publish_queue", llm_client=self.llm)
 
     def _plan_for_topic(self, topic_bundle: Dict[str, Any]) -> Dict[str, Any]:
         topic = str(topic_bundle.get("topic") or "Documentary Breakdown")
@@ -80,10 +89,28 @@ class AutonomousSuite:
             plan.setdefault("hook", topic_bundle.get("hook") or f"Inside {topic}.")
         return plan
 
+    def _enrich_asset_for_publish(
+        self,
+        built: Dict[str, Any],
+        topic_bundle: Dict[str, Any],
+        plan: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        meta = built.get("metadata") if isinstance(built.get("metadata"), dict) else {}
+        hook_style = str(topic_bundle.get("hook_style") or plan.get("hook_style") or "high_tension")
+        enriched = dict(built)
+        enriched.setdefault("topic", str(topic_bundle.get("topic") or plan.get("topic") or meta.get("title") or "Documentary"))
+        enriched.setdefault("plan", plan)
+        enriched.setdefault("hook_style", hook_style)
+        if isinstance(meta.get("yt_metadata"), dict):
+            enriched.setdefault("yt_metadata", meta["yt_metadata"])
+        if isinstance(meta.get("fb_metadata"), dict):
+            enriched.setdefault("fb_metadata", meta["fb_metadata"])
+        return enriched
+
     def run_daily_schedule(
         self,
-        long_count: int = 3,
-        short_count: int = 3,
+        long_count: int = 1,
+        short_count: int = 1,
         metrics: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
@@ -91,7 +118,10 @@ class AutonomousSuite:
         short_results: List[Dict[str, Any]] = []
         diagnostics: List[Dict[str, Any]] = []
 
-        for idx in range(1, max(1, long_count) + 1):
+        safe_long_count = max(0, int(long_count))
+        safe_short_count = max(0, int(short_count))
+
+        for idx in range(1, safe_long_count + 1):
             pick = self.brain.pick_highest_retention_topic(seed_index=idx * 3)
             plan = self._plan_for_topic(pick)
             diag = self.brain.diagnose_and_adapt(plan, metrics=metrics)
@@ -99,23 +129,25 @@ class AutonomousSuite:
 
             stem = f"long_{stamp}_{idx}"
             built = self.factory.build_long_video(plan, stem=stem, slot_index=idx)
-            pub = self.publisher.publish_asset(built)
+            publish_item = self._enrich_asset_for_publish(built, pick, plan)
+            pub = self.publisher.publish_asset(publish_item)
             self.brain.mark_topic_used(pick["topic"])
-            long_results.append({**built, "publish": pub, "topic_bundle": pick})
+            long_results.append({**publish_item, "publish": pub, "topic_bundle": pick})
 
-        anchor_plan = long_results[0] if long_results else None
-        for s_idx in range(1, max(1, short_count) + 1):
-            if anchor_plan and s_idx == 1:
-                pick = anchor_plan["topic_bundle"]
-                plan = self._plan_for_topic(pick)
+        anchor_entry = long_results[0] if long_results else None
+        for s_idx in range(1, safe_short_count + 1):
+            if anchor_entry and s_idx == 1 and isinstance(anchor_entry.get("plan"), dict):
+                pick = anchor_entry["topic_bundle"]
+                plan = anchor_entry["plan"]
             else:
                 pick = self.brain.pick_highest_retention_topic(seed_index=50 + s_idx * 5)
                 plan = self._plan_for_topic(pick)
             s_stem = f"short_{stamp}_{s_idx}"
             s_built = self.factory.build_short_video(plan, stem=s_stem, slot_index=s_idx)
-            s_pub = self.publisher.publish_asset(s_built)
+            s_publish_item = self._enrich_asset_for_publish(s_built, pick, plan)
+            s_pub = self.publisher.publish_asset(s_publish_item)
             self.brain.mark_topic_used(pick["topic"])
-            short_results.append({**s_built, "publish": s_pub, "topic_bundle": pick})
+            short_results.append({**s_publish_item, "publish": s_pub, "topic_bundle": pick})
 
         return {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
