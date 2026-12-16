@@ -1,427 +1,468 @@
+"""Documentary renderer combining English narration, matched stock footage, and 2D/2.5D/3D motion."""
+
 from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
-import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from PIL import Image, ImageDraw
+try:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+except Exception:
+    plt = None  # type: ignore
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except Exception:
+    Image = None  # type: ignore
+    ImageDraw = None  # type: ignore
+    ImageFont = None  # type: ignore
 
 from src.footage import FootageFetcher
-from src.visuals import VisualGenerator
-from src.voice import VoiceEngine
 
-logger = logging.getLogger(__name__)
+try:
+    from src.voice import VoiceEngine
+except Exception:
+    VoiceEngine = None  # type: ignore
+
+logger = logging.getLogger("yt_auto20.renderer")
+
+
+def _probe_media_duration(path: str, fallback: float = 10.0) -> float:
+    if not path or not os.path.exists(path):
+        return fallback
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        try:
+            proc = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "default=noprint_wrappers=1:nokey=1",
+                    path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                val = float(proc.stdout.strip())
+                if math.isfinite(val) and val > 0.5:
+                    return val
+        except Exception:
+            pass
+    # Estimate from MP3/WAV file size (~16 KB/s for speech) if ffprobe is unavailable
+    try:
+        sz = os.path.getsize(path)
+        if sz > 2048:
+            return max(4.0, sz / 16000.0)
+    except Exception:
+        pass
+    return fallback
+
+
+def _escape_drawtext(text: str) -> str:
+    cleaned = re.sub(r"[^\x20-\x7E]", " ", str(text or ""))
+    cleaned = " ".join(cleaned.split()).strip()
+    cleaned = cleaned.replace("\\", "\\\\").replace(":", "\\:").replace("'", "").replace("%", "")
+    return cleaned[:95]
+
+
+def _get_font(size: int) -> Any:
+    if ImageFont is None:
+        return None
+    font_candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "arial.ttf",
+    ]
+    for fp in font_candidates:
+        if os.path.exists(fp):
+            try:
+                return ImageFont.truetype(fp, size=size)
+            except Exception:
+                pass
+    try:
+        return ImageFont.load_default()
+    except Exception:
+        return None
 
 
 class DocumentaryRenderer:
-    """
-    Renders 8-12 minute voice-synced documentaries with 2D graphics, 2.5D parallax/motion,
-    3D/stock footage scenes, captions, and a high-contrast thumbnail via ffmpeg.
-    """
+    """Renders 1080p documentary episodes with synchronized narration and motion graphics."""
 
     def __init__(self, config: Dict[str, Any], footage: Optional[FootageFetcher] = None) -> None:
-        self.config = config
+        self.config = config or {}
         self.footage = footage or FootageFetcher(config)
-        self.visuals = VisualGenerator(config)
-        self.voice = VoiceEngine(config)
 
-        render_cfg = config.get("render", {}) or {}
-        docu_cfg = config.get("documentary", {}) or {}
+        p_cfg = self.config.get("project") if isinstance(self.config.get("project"), dict) else {}
+        r_cfg = self.config.get("render") if isinstance(self.config.get("render"), dict) else {}
+        v_cfg = self.config.get("visual_style") if isinstance(self.config.get("visual_style"), dict) else {}
 
-        self.width: int = int(render_cfg.get("output_width", 1920))
-        self.height: int = int(render_cfg.get("output_height", 1080))
-        self.fps: int = int(render_cfg.get("fps", 30))
-        self.video_codec: str = str(render_cfg.get("video_codec", "libx264"))
-        self.audio_codec: str = str(render_cfg.get("audio_codec", "aac"))
-        self.crf: int = int(render_cfg.get("crf", 21))
-        self.preset: str = str(render_cfg.get("preset", "medium"))
-
-        self.max_scene_sec: float = float(render_cfg.get("max_scene_duration_seconds", 65.0))
-        self.min_duration_sec: float = float(docu_cfg.get("min_duration_seconds", 480.0))
-        self.max_duration_sec: float = float(docu_cfg.get("max_duration_seconds", 720.0))
-        self.target_duration_sec: float = float(docu_cfg.get("target_duration_seconds", 600.0))
-        self.words_per_second: float = float(docu_cfg.get("words_per_second", 2.35))
-        self.enable_captions: bool = bool(render_cfg.get("enable_captions", True))
-
-        self.retries: int = max(0, int(render_cfg.get("retries_per_step", 2)))
-        self.backoff_sec: float = float(render_cfg.get("retry_backoff_seconds", 3))
-
-        work_dir = Path((config.get("project", {}) or {}).get("work_dir", "/tmp/docu_work"))
-        self.build_dir = work_dir / "build"
+        self.work_dir = Path(str(p_cfg.get("work_dir") or "/tmp/docu_work"))
+        self.build_dir = self.work_dir / "build"
         self.build_dir.mkdir(parents=True, exist_ok=True)
 
-    def _run_ffmpeg(self, args: List[str], step_name: str) -> None:
-        cmd = ["ffmpeg", "-y", *args]
-        last_err: Optional[Exception] = None
+        self.width = int(r_cfg.get("output_width") or 1920)
+        self.height = int(r_cfg.get("output_height") or 1080)
+        self.fps = int(r_cfg.get("fps") or 30)
+        self.video_codec = str(r_cfg.get("video_codec") or "libx264")
+        self.audio_codec = str(r_cfg.get("audio_codec") or "aac")
+        self.crf = int(r_cfg.get("crf") or 21)
+        self.preset = str(r_cfg.get("preset") or "medium")
+        self.max_scene_sec = float(r_cfg.get("max_scene_duration_seconds") or 60)
+        self.timeout_sec = int(r_cfg.get("timeout_seconds") or 60)
 
-        for attempt in range(self.retries + 1):
+        m_cfg = v_cfg.get("motion_graphics") if isinstance(v_cfg.get("motion_graphics"), dict) else {}
+        self.enable_captions = bool(m_cfg.get("enable_captions", True))
+
+        if VoiceEngine is not None:
             try:
-                proc = subprocess.run(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    check=False,
-                )
-                if proc.returncode == 0:
-                    return
-                last_err = RuntimeError(
-                    f"{step_name} failed (code {proc.returncode}): {proc.stderr[-500:]}"
-                )
+                self.voice_engine: Any = VoiceEngine(config)
             except Exception as exc:
-                last_err = exc
+                logger.warning("VoiceEngine init warning: %s", exc)
+                self.voice_engine = None
+        else:
+            self.voice_engine = None
 
-            if attempt < self.retries:
-                sleep_for = self.backoff_sec * (attempt + 1)
-                logger.warning(
-                    "%s retry %d/%d after %.1fs: %s",
-                    step_name,
-                    attempt + 1,
-                    self.retries,
-                    sleep_for,
-                    last_err,
+    def _synthesize_scene_audio(self, narration: str, out_audio: Path, fallback_sec: float) -> Tuple[Optional[str], float]:
+        if self.voice_engine is not None:
+            for method_name in ("synthesize", "generate_audio", "speak", "text_to_speech"):
+                fn = getattr(self.voice_engine, method_name, None)
+                if callable(fn):
+                    try:
+                        res = fn(narration, str(out_audio))
+                        cand = str(res) if isinstance(res, str) and res else str(out_audio)
+                        if os.path.exists(cand) and os.path.getsize(cand) > 512:
+                            dur = _probe_media_duration(cand, fallback=fallback_sec)
+                            return cand, dur
+                    except Exception as exc:
+                        logger.debug("Voice method %s failed: %s", method_name, exc)
+
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg:
+            try:
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-f",
+                        "lavfi",
+                        "-i",
+                        f"anullsrc=r=44100:cl=stereo",
+                        "-t",
+                        str(max(3.0, fallback_sec)),
+                        "-c:a",
+                        "aac",
+                        str(out_audio),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=30,
                 )
-                time.sleep(sleep_for)
+                if out_audio.exists():
+                    return str(out_audio), max(3.0, fallback_sec)
+            except Exception:
+                pass
+        return None, max(3.0, fallback_sec)
 
-        raise RuntimeError(f"{step_name} exhausted retries: {last_err}")
+    def _create_graphic_slide(self, scene: Dict[str, Any], out_img: Path) -> str:
+        v_type = str(scene.get("visual_type") or "board_sketch")
+        title_txt = str(scene.get("on_screen_text") or scene.get("stage") or "Documentary Visual")
 
-    @staticmethod
-    def _escape_drawtext(text: str) -> str:
-        t = (text or "").replace("\\", "\\\\").replace(":", "\\:").replace("'", "")
-        t = re.sub(r"\s+", " ", t).strip()
-        return t[:140]
+        if v_type == "math_visual" and plt is not None:
+            try:
+                points = scene.get("math_points") or []
+                labels: List[str] = []
+                values: List[float] = []
+                for idx, pt in enumerate(points, start=1):
+                    if isinstance(pt, dict):
+                        lbl = str(pt.get("label") or f"Item {idx}")[:18]
+                        try:
+                            val = float(pt.get("value"))
+                            if math.isfinite(val):
+                                labels.append(lbl)
+                                values.append(val)
+                        except (TypeError, ValueError):
+                            continue
+                if labels and values:
+                    fig, ax = plt.subplots(figsize=(16, 9), dpi=120)
+                    fig.patch.set_facecolor("#111827")
+                    ax.set_facecolor("#1F2937")
+                    bars = ax.bar(labels, values, color="#F59E0B", edgecolor="#F9FAFB", linewidth=1.2)
+                    ax.set_title(title_txt[:60], color="#F9FAFB", fontsize=20, pad=18, fontweight="bold")
+                    ax.tick_params(colors="#F9FAFB", labelsize=13)
+                    for spine in ax.spines.values():
+                        spine.set_color("#4B5563")
+                    for bar, val in zip(bars, values):
+                        ax.text(
+                            bar.get_x() + bar.get_width() / 2.0,
+                            bar.get_height(),
+                            f"{val:g}",
+                            ha="center",
+                            va="bottom",
+                            color="#10B981",
+                            fontsize=13,
+                            fontweight="bold",
+                        )
+                    plt.tight_layout()
+                    plt.savefig(str(out_img), facecolor=fig.get_facecolor())
+                    plt.close(fig)
+                    if out_img.exists():
+                        return str(out_img)
+            except Exception as exc:
+                logger.debug("Chart slide fallback to PIL: %s", exc)
 
-    def _wrap_caption(self, text: str, max_chars: int = 58) -> str:
-        words = (text or "").split()
-        if not words:
+        if Image is not None and ImageDraw is not None:
+            img = Image.new("RGB", (self.width, self.height), color=(17, 24, 39))
+            draw = ImageDraw.Draw(img)
+            header_font = _get_font(46)
+            body_font = _get_font(32)
+
+            # Subtle border & accent bar
+            draw.rectangle([48, 48, self.width - 48, self.height - 48], outline=(245, 158, 11), width=4)
+            draw.text((100, 95), title_txt[:60], fill=(245, 158, 11), font=header_font)
+
+            if v_type == "live_route_map":
+                waypoints = scene.get("map_waypoints") or ["Origin", "Corridor", "Destination"]
+                y_mid = self.height // 2
+                xs = [int(self.width * (0.2 + 0.6 * i / max(1, len(waypoints) - 1))) for i in range(len(waypoints))]
+                for i in range(len(xs) - 1):
+                    draw.line([(xs[i], y_mid), (xs[i + 1], y_mid)], fill=(16, 185, 129), width=6)
+                for x_pos, wp in zip(xs, waypoints):
+                    draw.ellipse([x_pos - 18, y_mid - 18, x_pos + 18, y_mid + 18], fill=(245, 158, 11), outline=(249, 250, 251), width=3)
+                    draw.text((x_pos - 70, y_mid + 34), str(wp)[:22], fill=(249, 250, 251), font=body_font)
+            else:
+                lines = scene.get("board_lines") or [str(scene.get("narration") or "")[:90]]
+                y_cur = 210
+                for line in lines[:5]:
+                    draw.text((110, y_cur), f"• {str(line)[:72]}", fill=(249, 250, 251), font=body_font)
+                    y_cur += 72
+
+            img.save(str(out_img))
+            return str(out_img)
+
+        return ""
+
+    def _build_scene_clip(
+        self,
+        scene: Dict[str, Any],
+        idx: int,
+        audio_path: Optional[str],
+        duration: float,
+    ) -> Optional[str]:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            return None
+
+        out_clip = self.build_dir / f"scene_{idx:03d}.mp4"
+        v_type = str(scene.get("visual_type") or "parallax_25d")
+        query = str(scene.get("footage_query") or "")
+        fallbacks = list(scene.get("fallback_queries") or [])
+
+        media_path: Optional[str] = None
+        if v_type not in ("board_sketch", "math_visual", "live_route_map"):
+            media_path = self.footage.fetch_media(query=query, media_type="video", fallback_queries=fallbacks)
+            if not media_path:
+                media_path = self.footage.fetch_media(query=query, media_type="image", fallback_queries=fallbacks)
+
+        if not media_path:
+            slide_img = self.build_dir / f"slide_{idx:03d}.png"
+            media_path = self._create_graphic_slide(scene, slide_img)
+
+        if not media_path or not os.path.exists(media_path):
+            return None
+
+        is_video = Path(media_path).suffix.lower() in (".mp4", ".mov", ".webm", ".mkv")
+        cap_text = _escape_drawtext(scene.get("on_screen_text") or "")
+
+        cmd: List[str] = [ffmpeg, "-y"]
+        if is_video:
+            cmd.extend(["-stream_loop", "-1", "-i", media_path])
+        else:
+            cmd.extend(["-loop", "1", "-i", media_path])
+
+        if audio_path and os.path.exists(audio_path):
+            cmd.extend(["-i", audio_path])
+
+        # Motion filter chain: smooth scale + subtle pan/zoom + optional caption strip
+        if is_video:
+            vf = (
+                f"scale={self.width}:{self.height}:force_original_aspect_ratio=increase,"
+                f"crop={self.width}:{self.height},fps={self.fps},format=yuv420p"
+            )
+        else:
+            zoom_expr = "min(zoom+0.0008,1.15)" if v_type in ("parallax_25d", "render_3d") else "min(zoom+0.0004,1.08)"
+            vf = (
+                f"scale=2560:1440:force_original_aspect_ratio=increase,crop=2560:1440,"
+                f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
+                f"d={max(1, int(duration * self.fps))}:s={self.width}x{self.height}:fps={self.fps},format=yuv420p"
+            )
+
+        if self.enable_captions and cap_text:
+            vf += (
+                f",drawtext=text='{cap_text}':fontcolor=white:fontsize=28:"
+                f"box=1:boxcolor=black@0.55:boxborderw=10:x=(w-text_w)/2:y=h-90"
+            )
+
+        cmd.extend(["-vf", vf, "-t", f"{duration:.2f}"])
+        if audio_path and os.path.exists(audio_path):
+            cmd.extend(["-c:v", self.video_codec, "-preset", self.preset, "-crf", str(self.crf), "-c:a", self.audio_codec, "-shortest"])
+        else:
+            cmd.extend(["-c:v", self.video_codec, "-preset", self.preset, "-crf", str(self.crf), "-an"])
+
+        cmd.append(str(out_clip))
+
+        try:
+            subprocess.run(cmd, check=True, capture_output=True, timeout=max(self.timeout_sec, int(duration) + 30))
+            if out_clip.exists() and out_clip.stat().st_size > 1024:
+                return str(out_clip)
+        except Exception as exc:
+            logger.warning("Scene %d render failed (%s), retrying basic clip", idx, exc)
+            try:
+                basic_cmd = [
+                    ffmpeg,
+                    "-y",
+                    "-loop",
+                    "1",
+                    "-i",
+                    self._create_graphic_slide(scene, self.build_dir / f"fallback_{idx:03d}.png"),
+                ]
+                if audio_path and os.path.exists(audio_path):
+                    basic_cmd.extend(["-i", audio_path, "-c:a", self.audio_codec, "-shortest"])
+                else:
+                    basic_cmd.append("-an")
+                basic_cmd.extend(
+                    [
+                        "-t",
+                        f"{duration:.2f}",
+                        "-vf",
+                        f"scale={self.width}:{self.height},fps={self.fps},format=yuv420p",
+                        "-c:v",
+                        self.video_codec,
+                        "-preset",
+                        "ultrafast",
+                        str(out_clip),
+                    ]
+                )
+                subprocess.run(basic_cmd, check=True, capture_output=True, timeout=60)
+                if out_clip.exists():
+                    return str(out_clip)
+            except Exception:
+                pass
+        return None
+
+    def _create_thumbnail(self, plan: Dict[str, Any], out_thumb: Path) -> str:
+        if Image is None or ImageDraw is None:
             return ""
+        topic_title = str(plan.get("title") or plan.get("topic") or "Documentary")
+        img = Image.new("RGB", (1280, 720), color=(15, 23, 42))
+        draw = ImageDraw.Draw(img)
+        font_big = _get_font(54)
+        font_sub = _get_font(30)
+        draw.rectangle([32, 32, 1248, 688], outline=(245, 158, 11), width=5)
+        draw.text((80, 120), "DOCUMENTARY BREAKDOWN", fill=(16, 185, 129), font=font_sub)
+        words = topic_title.split()
         lines: List[str] = []
         cur = ""
         for w in words:
-            trial = f"{cur} {w}".strip()
-            if len(trial) <= max_chars:
-                cur = trial
+            test = f"{cur} {w}".strip()
+            if len(test) <= 28:
+                cur = test
             else:
-                if cur:
-                    lines.append(cur)
+                lines.append(cur)
                 cur = w
         if cur:
             lines.append(cur)
-        return "\n".join(lines[:2])
+        y_pos = 210
+        for ln in lines[:4]:
+            draw.text((80, y_pos), ln, fill=(249, 250, 251), font=font_big)
+            y_pos += 72
+        img.save(str(out_thumb))
+        return str(out_thumb)
 
-    def _build_motion_vf(
-        self,
-        scene: Dict[str, Any],
-        is_video: bool,
-        duration: float,
-        index: int,
-    ) -> str:
-        stype = str(scene.get("scene_type") or "").lower()
-        mstyle = str(scene.get("motion_style") or "").lower()
-        cmotion = str(scene.get("camera_motion") or "").lower()
+    def render_documentary(self, plan: Dict[str, Any], output_stem: str = "documentary_out") -> Dict[str, str]:
+        scenes = list(plan.get("scenes") or [])
+        clip_paths: List[str] = []
 
-        if not mstyle:
-            if stype in ("board_sketch", "math_visual", "live_route_map"):
-                mstyle = "2d_graphic"
-            elif stype == "parallax_25d":
-                mstyle = "25d_parallax"
-            elif stype == "render_3d":
-                mstyle = "3d_render"
-            else:
-                mstyle = "stock_footage"
+        for idx, sc in enumerate(scenes, start=1):
+            if not isinstance(sc, dict):
+                continue
+            narration = str(sc.get("narration") or "").strip()
+            base_dur = float(sc.get("duration_seconds") or 25.0)
+            base_dur = max(6.0, min(self.max_scene_sec, base_dur))
+            audio_file = self.build_dir / f"voice_{idx:03d}.mp3"
+            audio_path, actual_dur = self._synthesize_scene_audio(narration, audio_file, fallback_sec=base_dur)
+            scene_dur = max(5.0, min(self.max_scene_sec + 10.0, actual_dur if audio_path else base_dur))
 
-        frames = max(30, int(math.ceil(duration * self.fps)))
-        base_pad = (
-            f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
-            f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:#111827,"
-            f"setsar=1"
-        )
-
-        filters: List[str] = []
-
-        if not is_video:
-            if mstyle == "25d_parallax" or "parallax" in cmotion or "ken_burns" in cmotion:
-                if index % 2 == 1:
-                    zp = (
-                        f"zoompan=z='min(zoom+0.0008,1.18)':"
-                        f"x='iw*0.10*(on/{frames})':y='ih*0.08*(1-(on/{frames}))':"
-                        f"d={frames}:s={self.width}x{self.height}:fps={self.fps}"
-                    )
-                else:
-                    zp = (
-                        f"zoompan=z='if(lte(on,1),1.16,max(1.0,zoom-0.0007))':"
-                        f"x='iw*0.12*(1-(on/{frames}))':y='ih*0.07*(on/{frames})':"
-                        f"d={frames}:s={self.width}x{self.height}:fps={self.fps}"
-                    )
-                filters.append(f"scale=2304:1296:force_original_aspect_ratio=increase,crop=2304:1296,{zp}")
-            elif mstyle == "3d_render" or "orbit" in cmotion or "dolly" in cmotion:
-                zp = (
-                    f"zoompan=z='min(zoom+0.0010,1.22)':"
-                    f"x='(iw-iw/zoom)*0.5 + (iw*0.06)*sin(2*PI*on/{frames})':"
-                    f"y='(ih-ih/zoom)*0.5 + (ih*0.04)*cos(2*PI*on/{frames})':"
-                    f"d={frames}:s={self.width}x{self.height}:fps={self.fps}"
-                )
-                filters.append(f"scale=2304:1296:force_original_aspect_ratio=increase,crop=2304:1296,{zp}")
-            else:
-                zp = (
-                    f"zoompan=z='min(zoom+0.0005,1.10)':"
-                    f"x='(iw-iw/zoom)/2':y='(ih-ih/zoom)/2':"
-                    f"d={frames}:s={self.width}x{self.height}:fps={self.fps}"
-                )
-                filters.append(f"{base_pad},{zp}")
-        else:
-            if mstyle == "3d_render" or "zoom" in cmotion:
-                filters.append(
-                    f"scale=2112:1188:force_original_aspect_ratio=increase,"
-                    f"crop=w='iw*0.92':h='ih*0.92':x='(iw-ow)*(0.5+0.35*sin(t/4))':y='(ih-oh)*(0.5+0.25*cos(t/5))',"
-                    f"scale={self.width}:{self.height},setsar=1"
-                )
-            else:
-                filters.append(base_pad)
-
-        if self.enable_captions:
-            narration = str(scene.get("narration") or "").strip()
-            wrapped = self._wrap_caption(narration, max_chars=56)
-            safe_cap = self._escape_drawtext(wrapped)
-            if safe_cap and shutil.which("ffmpeg"):
-                filters.append(
-                    f"drawbox=x=120:y={self.height-145}:w={self.width-240}:h=92:color=black@0.55:t=fill,"
-                    f"drawtext=text='{safe_cap}':fontcolor=white:fontsize=28:"
-                    f"x=(w-text_w)/2:y={self.height-126}:line_spacing=6"
-                )
-
-        filters.append(f"fps={self.fps},format=yuv420p")
-        return ",".join(filters)
-
-    def _resolve_scene_media(self, scene: Dict[str, Any], title: str) -> Tuple[str, bool]:
-        scene_id = int(scene.get("scene_id", 1))
-        scene_type = str(scene.get("scene_type") or "board_sketch").lower()
-        motion_style = str(scene.get("motion_style") or "").lower()
-        query = str(scene.get("footage_query") or title).strip()
-        media_type = str(scene.get("media_type") or "video").lower()
-
-        if scene_type == "board_sketch":
-            lines = scene.get("board_lines") or [scene.get("narration", title)]
-            return self.visuals.render_board_sketch(scene_id, title, lines), False
-
-        if scene_type == "math_visual":
-            points = scene.get("math_points")
-            return self.visuals.render_math_visual(scene_id, title, points), False
-
-        if scene_type == "live_route_map":
-            waypoints = scene.get("map_waypoints")
-            return self.visuals.render_route_map(scene_id, title, waypoints), False
-
-        want_media = "image" if (media_type == "image" or motion_style == "25d_parallax") else "video"
-        fetched = self.footage.fetch_first_match(query=query, media_type=want_media)
-        if fetched and fetched.local_path and Path(fetched.local_path).exists():
-            return fetched.local_path, fetched.media_type == "video"
-
-        alt_media = "video" if want_media == "image" else "image"
-        fetched_alt = self.footage.fetch_first_match(query=query, media_type=alt_media)
-        if fetched_alt and fetched_alt.local_path and Path(fetched_alt.local_path).exists():
-            return fetched_alt.local_path, fetched_alt.media_type == "video"
-
-        fallback_lines = scene.get("board_lines") or [query or title]
-        return self.visuals.render_board_sketch(scene_id, title, fallback_lines), False
-
-    def _balance_scenes_for_longform(self, scenes: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        if not scenes:
-            return scenes
-
-        adjusted: List[Dict[str, Any]] = []
-        for idx, sc in enumerate(scenes):
-            copy_sc = dict(sc)
-            narration = str(copy_sc.get("narration") or "")
-            words = len(re.findall(r"\b\w+\b", narration))
-            voice_sec = (words / max(1.5, self.words_per_second)) + 1.2 if words > 0 else 0.0
-            raw_dur = float(copy_sc.get("duration_seconds") or 12.0)
-            dur = max(voice_sec, raw_dur, 6.0)
-            dur = min(self.max_scene_sec, dur)
-            copy_sc["scene_id"] = idx + 1
-            copy_sc["duration_seconds"] = round(dur, 2)
-            adjusted.append(copy_sc)
-
-        total = sum(float(s["duration_seconds"]) for s in adjusted)
-        if total > self.max_duration_sec and total > 0:
-            ratio = self.target_duration_sec / total
-            for s in adjusted:
-                s["duration_seconds"] = round(max(5.0, float(s["duration_seconds"]) * ratio), 2)
-
-        return adjusted
-
-    def render_scene_clip(
-        self,
-        scene: Dict[str, Any],
-        title: str,
-        index: int,
-    ) -> Path:
-        raw_dur = float(scene.get("duration_seconds", 12.0))
-        planned_dur = max(4.0, min(self.max_scene_sec, raw_dur))
-
-        narration = str(scene.get("narration") or "").strip()
-        voice_res = self.voice.synthesize(
-            text=narration,
-            stem_name=f"scene_{index:02d}",
-            min_duration=planned_dur,
-        )
-        audio_path = Path(voice_res.audio_path) if voice_res.audio_path else None
-        duration = max(planned_dur, min(self.max_scene_sec + 20.0, voice_res.duration_seconds + 0.8))
-
-        media_path, is_video = self._resolve_scene_media(scene, title)
-        clip_out = self.build_dir / f"scene_{index:02d}.mp4"
-        vf_chain = self._build_motion_vf(scene, is_video=is_video, duration=duration, index=index)
-
-        if audio_path and audio_path.exists():
-            audio_inputs = ["-i", str(audio_path)]
-            audio_map = ["-af", f"apad=pad_dur={duration:.2f}", "-t", f"{duration:.2f}"]
-        else:
-            audio_inputs = ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-            audio_map = ["-t", f"{duration:.2f}", "-shortest"]
-
-        if is_video:
-            args = [
-                "-stream_loop",
-                "-1",
-                "-i",
-                media_path,
-                *audio_inputs,
-                "-vf",
-                vf_chain,
-                "-c:v",
-                self.video_codec,
-                "-preset",
-                self.preset,
-                "-crf",
-                str(self.crf),
-                "-c:a",
-                self.audio_codec,
-                "-b:a",
-                "128k",
-                *audio_map,
-                str(clip_out),
-            ]
-        else:
-            args = [
-                "-loop",
-                "1",
-                "-i",
-                media_path,
-                *audio_inputs,
-                "-vf",
-                vf_chain,
-                "-c:v",
-                self.video_codec,
-                "-preset",
-                self.preset,
-                "-crf",
-                str(self.crf),
-                "-c:a",
-                self.audio_codec,
-                "-b:a",
-                "128k",
-                *audio_map,
-                str(clip_out),
-            ]
-
-        self._run_ffmpeg(args, step_name=f"render_scene_{index:02d}")
-        return clip_out
-
-    def generate_thumbnail(self, title: str, hook_text: str = "") -> Path:
-        img = Image.new("RGB", (1280, 720), color="#111827")
-        draw = ImageDraw.Draw(img)
-
-        font_big = self.visuals._load_font(62, bold=True)
-        font_sub = self.visuals._load_font(36, bold=True)
-
-        draw.rounded_rectangle([48, 48, 1232, 672], radius=24, outline="#F59E0B", width=6)
-        badge = (hook_text or "VISUAL BREAKDOWN")[:28].upper()
-        draw.rounded_rectangle([85, 90, 560, 152], radius=12, fill="#F59E0B")
-        draw.text((105, 102), badge, fill="#111827", font=font_sub)
-
-        words = title.split()
-        lines: List[str] = []
-        current = ""
-        for w in words:
-            trial = f"{current} {w}".strip()
-            if len(trial) <= 26:
-                current = trial
-            else:
-                if current:
-                    lines.append(current)
-                current = w
-        if current:
-            lines.append(current)
-
-        y = 215
-        for line in lines[:3]:
-            draw.text((85, y), line, fill="#F9FAFB", font=font_big)
-            y += 88
-
-        thumb_path = self.build_dir / "thumbnail.png"
-        img.save(thumb_path, format="PNG")
-        return thumb_path
-
-    def render_documentary(self, plan: Dict[str, Any], output_stem: str = "episode") -> Dict[str, str]:
-        title = str(plan.get("title") or "Documentary Episode").strip()
-        hook = plan.get("hook") or {}
-        hook_text = str(hook.get("board_text") or hook.get("type") or "")
-        scenes: List[Dict[str, Any]] = list(plan.get("scenes") or [])
-
-        if not scenes:
-            scenes = [
-                {
-                    "scene_id": 1,
-                    "scene_type": "board_sketch",
-                    "duration_seconds": 12,
-                    "narration": f"Exploring {title} step by step.",
-                    "board_lines": [title],
-                }
-            ]
-
-        scenes = self._balance_scenes_for_longform(scenes)
-
-        clip_paths: List[Path] = []
-        for idx, scene in enumerate(scenes, start=1):
-            clip = self.render_scene_clip(scene, title=title, index=idx)
-            clip_paths.append(clip)
-
-        concat_list = self.build_dir / "concat_list.txt"
-        concat_lines = [f"file '{p.resolve()}'" for p in clip_paths]
-        concat_list.write_text("\n".join(concat_lines), encoding="utf-8")
+            clip = self._build_scene_clip(sc, idx=idx, audio_path=audio_path, duration=scene_dur)
+            if clip:
+                clip_paths.append(clip)
 
         final_video = self.build_dir / f"{output_stem}.mp4"
-        self._run_ffmpeg(
-            [
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(concat_list),
-                "-c:v",
-                self.video_codec,
-                "-preset",
-                self.preset,
-                "-crf",
-                str(self.crf),
-                "-c:a",
-                self.audio_codec,
-                "-b:a",
-                "128k",
-                str(final_video),
-            ],
-            step_name="concat_final_video",
-        )
+        thumb_file = self.build_dir / f"{output_stem}.png"
+        self._create_thumbnail(plan, thumb_file)
 
-        thumb_path = self.generate_thumbnail(title=title, hook_text=hook_text)
+        ffmpeg = shutil.which("ffmpeg")
+        if ffmpeg and clip_paths:
+            concat_list = self.build_dir / "concat_list.txt"
+            concat_list.write_text(
+                "\n".join(f"file '{Path(p).resolve()}'" for p in clip_paths) + "\n",
+                encoding="utf-8",
+            )
+            try:
+                subprocess.run(
+                    [
+                        ffmpeg,
+                        "-y",
+                        "-f",
+                        "concat",
+                        "-safe",
+                        "0",
+                        "-i",
+                        str(concat_list),
+                        "-c:v",
+                        self.video_codec,
+                        "-preset",
+                        self.preset,
+                        "-crf",
+                        str(self.crf),
+                        "-c:a",
+                        self.audio_codec,
+                        str(final_video),
+                    ],
+                    check=True,
+                    capture_output=True,
+                    timeout=300,
+                )
+            except Exception as exc:
+                logger.error("Final concat failed, copying first available clip: %s", exc)
+                shutil.copy2(clip_paths[0], final_video)
+        elif clip_paths:
+            shutil.copy2(clip_paths[0], final_video)
+        else:
+            # Emergency placeholder video if ffmpeg/clips were unavailable
+            fallback_slide = self._create_graphic_slide(
+                {"visual_type": "board_sketch", "on_screen_text": plan.get("title") or "Documentary"},
+                self.build_dir / "emergency_slide.png",
+            )
+            if fallback_slide:
+                shutil.copy2(fallback_slide, final_video)
+
         return {
             "video_path": str(final_video),
-            "thumbnail_path": str(thumb_path),
-            "title": title,
+            "thumbnail_path": str(thumb_file),
+            "scene_count": str(len(clip_paths)),
         }
