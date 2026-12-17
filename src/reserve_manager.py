@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from src.drive import DriveManager
+from src.quality_gate import validate_video
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +66,10 @@ class ReserveManager:
         if not vid_path.exists():
             logger.warning("Cannot add to reserve; video missing: %s", video_local_path)
             return None
+        qc = validate_video(str(vid_path), profile="long", config=self.config)
+        if not qc.get("ok"):
+            logger.error("Reserve upload blocked by quality gate: %s", qc.get("errors"))
+            return None
 
         now_iso = datetime.now(timezone.utc).isoformat()
         item_id = f"res_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
@@ -78,6 +83,9 @@ class ReserveManager:
             app_properties={"reserved_at": now_iso, "role": "reserve_video"},
             overwrite=False,
         )
+        if not isinstance(uploaded_vid, dict) or not uploaded_vid.get("id"):
+            logger.error("Reserve upload did not return a Drive file ID; item was not marked ready")
+            return None
 
         uploaded_thumb = None
         if thumbnail_local_path and Path(thumbnail_local_path).exists():
@@ -128,12 +136,20 @@ class ReserveManager:
         tmp_path.mkdir(parents=True, exist_ok=True)
 
         deployed_files: List[str] = []
+        video_deployed = False
 
         # Download video from reserve and upload to outputs with deployed_at timestamp
         if item.get("video_file_id") and item.get("video_name"):
             local_vid = tmp_path / item["video_name"]
             downloaded = self.drive.download_file(item["video_file_id"], str(local_vid))
             if downloaded and Path(downloaded).exists():
+                qc = validate_video(str(downloaded), profile="long", config=self.config)
+                if not qc.get("ok"):
+                    item["status"] = "blocked_quality"
+                    item["quality_check"] = qc
+                    self._save_state()
+                    logger.error("Reserve item %s failed quality checks and was not deployed", item.get("id"))
+                    return None
                 out_vid_name = f"deployed_{item['video_name']}"
                 up_out = self.drive.upload_file(
                     local_path=downloaded,
@@ -147,8 +163,9 @@ class ReserveManager:
                     },
                     overwrite=False,
                 )
-                if up_out:
+                if isinstance(up_out, dict) and up_out.get("id"):
                     deployed_files.append(out_vid_name)
+                    video_deployed = True
 
         # Download & deploy thumbnail if present
         if item.get("thumbnail_file_id") and item.get("thumbnail_name"):
@@ -168,8 +185,12 @@ class ReserveManager:
                     },
                     overwrite=False,
                 )
-                if up_thumb:
+                if isinstance(up_thumb, dict) and up_thumb.get("id"):
                     deployed_files.append(out_thumb_name)
+
+        if not video_deployed:
+            logger.error("Reserve item %s was not uploaded to outputs; keeping it ready", item.get("id"))
+            return None
 
         item["status"] = "deployed"
         item["deployed_at"] = now_iso

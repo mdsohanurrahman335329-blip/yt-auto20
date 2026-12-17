@@ -131,7 +131,8 @@ class AutonomousSuite:
             built = self.factory.build_long_video(plan, stem=stem, slot_index=idx)
             publish_item = self._enrich_asset_for_publish(built, pick, plan)
             pub = self.publisher.publish_asset(publish_item)
-            self.brain.mark_topic_used(pick["topic"])
+            if (pub.get("quality_check") or {}).get("ok"):
+                self.brain.mark_topic_used(pick["topic"])
             long_results.append({**publish_item, "publish": pub, "topic_bundle": pick})
 
         anchor_entry = long_results[0] if long_results else None
@@ -146,13 +147,25 @@ class AutonomousSuite:
             s_built = self.factory.build_short_video(plan, stem=s_stem, slot_index=s_idx)
             s_publish_item = self._enrich_asset_for_publish(s_built, pick, plan)
             s_pub = self.publisher.publish_asset(s_publish_item)
-            self.brain.mark_topic_used(pick["topic"])
+            if (s_pub.get("quality_check") or {}).get("ok"):
+                self.brain.mark_topic_used(pick["topic"])
             short_results.append({**s_publish_item, "publish": s_pub, "topic_bundle": pick})
+
+        all_results = long_results + short_results
+        youtube_published = sum(1 for item in all_results if ((item.get("publish") or {}).get("youtube") or {}).get("status") == "published")
+        facebook_published = sum(1 for item in all_results if ((item.get("publish") or {}).get("facebook") or {}).get("status") == "published")
+        quality_blocked = sum(
+            1 for item in all_results
+            if any(((item.get("publish") or {}).get(platform) or {}).get("status") == "blocked_quality" for platform in ("youtube", "facebook"))
+        )
 
         return {
             "timestamp_utc": datetime.now(timezone.utc).isoformat(),
             "long_videos_produced": len(long_results),
             "short_videos_produced": len(short_results),
+            "youtube_published": youtube_published,
+            "facebook_published": facebook_published,
+            "quality_blocked_items": quality_blocked,
             "long_videos": long_results,
             "short_videos": short_results,
             "retention_diagnostics": diagnostics,

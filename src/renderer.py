@@ -27,6 +27,7 @@ except Exception:
     ImageFont = None  # type: ignore
 
 from src.footage import FootageFetcher
+from src.quality_gate import validate_video
 
 try:
     from src.voice import VoiceEngine
@@ -186,31 +187,7 @@ class DocumentaryRenderer:
                     except Exception as exc:
                         logger.debug("Voice method %s failed: %s", method_name, exc)
 
-        ffmpeg = shutil.which("ffmpeg")
-        if ffmpeg:
-            try:
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-f",
-                        "lavfi",
-                        "-i",
-                        "anullsrc=r=44100:cl=stereo",
-                        "-t",
-                        str(max(3.0, fallback_sec)),
-                        "-c:a",
-                        "aac",
-                        str(out_audio),
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=30,
-                )
-                if out_audio.exists():
-                    return str(out_audio), max(3.0, fallback_sec)
-            except Exception:
-                pass
+        logger.error("Narration synthesis failed; refusing to substitute silent audio")
         return None, max(3.0, fallback_sec)
 
     def _create_graphic_slide(self, scene: Dict[str, Any], out_img: Path) -> str:
@@ -452,10 +429,14 @@ class DocumentaryRenderer:
             if not isinstance(sc, dict):
                 continue
             narration = str(sc.get("narration") or "").strip()
+            if not narration:
+                raise RuntimeError(f"Scene {idx} has no narration text")
             base_dur = float(sc.get("duration_seconds") or 25.0)
             base_dur = max(6.0, min(self.max_scene_sec, base_dur))
             audio_file = self.build_dir / f"voice_{idx:03d}.mp3"
             audio_path, actual_dur = self._synthesize_scene_audio(narration, audio_file, fallback_sec=base_dur)
+            if not audio_path:
+                raise RuntimeError(f"Scene {idx} has no usable narration audio")
             scene_dur = max(5.0, min(self.max_scene_sec + 10.0, actual_dur if audio_path else base_dur))
 
             clip = self._build_scene_clip(sc, idx=idx, audio_path=audio_path, duration=scene_dur)
@@ -544,6 +525,10 @@ class DocumentaryRenderer:
                     shutil.copy2(fallback_slide, final_video)
             elif fallback_slide:
                 shutil.copy2(fallback_slide, final_video)
+
+        qc = validate_video(str(final_video), profile="long", config=self.config)
+        if not qc.get("ok"):
+            raise RuntimeError("Rendered documentary failed quality checks: " + "; ".join(qc.get("errors") or []))
 
         return {
             "video_path": str(final_video),

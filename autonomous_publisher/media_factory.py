@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from autonomous_publisher.metadata_studio import MetadataAndThumbnailStudio
 from autonomous_publisher.retention_brain import RetentionBrain
+from src.quality_gate import validate_video
 
 try:
     from src.footage import FootageFetcher
@@ -135,31 +136,7 @@ class MediaFactory:
                     except Exception:
                         pass
 
-        ffmpeg = shutil.which("ffmpeg")
-        if ffmpeg:
-            try:
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-f",
-                        "lavfi",
-                        "-i",
-                        "anullsrc=r=44100:cl=stereo",
-                        "-t",
-                        str(max(4.0, fallback_sec)),
-                        "-c:a",
-                        "aac",
-                        str(out_mp3),
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=30,
-                )
-                if out_mp3.exists():
-                    return str(out_mp3), max(4.0, fallback_sec)
-            except Exception:
-                pass
+        logger.error("Narration synthesis failed; refusing to substitute silent audio")
         return None, max(4.0, fallback_sec)
 
     def _fetch_scene_media(self, scene: Dict[str, Any], idx: int) -> Optional[str]:
@@ -359,6 +336,33 @@ class MediaFactory:
         except Exception:
             return False
 
+    def _mux_audio(self, video_path: Path, audio_path: str, out_mp4: Path, duration: float) -> bool:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg or not video_path.exists() or not audio_path or not os.path.exists(audio_path):
+            return False
+        try:
+            subprocess.run(
+                [
+                    ffmpeg, "-y",
+                    "-i", str(video_path),
+                    "-i", audio_path,
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-t", f"{max(1.0, duration):.2f}",
+                    "-c:v", "copy",
+                    "-c:a", self.acodec,
+                    "-shortest",
+                    str(out_mp4),
+                ],
+                check=True,
+                capture_output=True,
+                timeout=max(90, int(duration) + 30),
+            )
+            return out_mp4.exists() and out_mp4.stat().st_size > 1024
+        except Exception as exc:
+            logger.error("Could not mux scene narration into %s: %s", out_mp4.name, exc)
+            return False
+
     def build_long_video(self, plan: Dict[str, Any], stem: str, slot_index: int) -> Dict[str, Any]:
         meta = self.studio.build_package(plan, format_type="long", slot_index=slot_index)
         final_mp4 = self.stage_dir / f"{stem}.mp4"
@@ -373,9 +377,13 @@ class MediaFactory:
             if not isinstance(sc, dict):
                 continue
             narr = str(sc.get("narration") or "").strip()
+            if not narr:
+                raise RuntimeError(f"Long scene {idx} has no narration text")
             target_d = max(12.0, min(60.0, float(sc.get("duration_seconds") or 35.0)))
             voice_path = self.stage_dir / f"{stem}_v_{idx:03d}.mp3"
             aud, actual_d = self._synth_voice(narr, voice_path, fallback_sec=target_d)
+            if not aud:
+                raise RuntimeError(f"Long scene {idx} has no usable narration audio")
             scene_dur = max(8.0, min(65.0, actual_d if aud else target_d))
 
             if scene_dur > 24.0:
@@ -396,14 +404,15 @@ class MediaFactory:
                     sub_clip = self.stage_dir / f"{stem}_c_{idx:03d}_{suffix}.mp4"
                     if self._render_clip_with_motion(media, sub_sc, None, p_dur, sub_clip, 1920, 1080):
                         sub_clips.append(str(sub_clip))
-                if sub_clips and aud:
-                    combined_sc = self.stage_dir / f"{stem}_sc_{idx:03d}.mp4"
-                    if len(sub_clips) > 1 and self._concat_clips(sub_clips, combined_sc, copy_stream=True):
-                        clips.append(str(combined_sc))
-                    else:
-                        clips.extend(sub_clips)
-                else:
-                    clips.extend(sub_clips)
+                if len(sub_clips) != 2:
+                    raise RuntimeError(f"Long scene {idx} did not render both visual segments")
+                silent_scene = self.stage_dir / f"{stem}_sc_{idx:03d}_silent.mp4"
+                if not self._concat_clips(sub_clips, silent_scene, copy_stream=True):
+                    raise RuntimeError(f"Long scene {idx} visual segments could not be joined")
+                voiced_scene = self.stage_dir / f"{stem}_sc_{idx:03d}.mp4"
+                if not self._mux_audio(silent_scene, aud, voiced_scene, scene_dur):
+                    raise RuntimeError(f"Long scene {idx} narration could not be muxed")
+                clips.append(str(voiced_scene))
                 total_sec += scene_dur
             else:
                 media = self._fetch_scene_media(sc, idx)
@@ -411,11 +420,14 @@ class MediaFactory:
                 if self._render_clip_with_motion(media, sc, aud, scene_dur, clip_out, 1920, 1080):
                     clips.append(str(clip_out))
                     total_sec += scene_dur
+                else:
+                    raise RuntimeError(f"Long scene {idx} failed to render")
 
-        if clips:
-            self._concat_clips(clips, final_mp4, copy_stream=False)
-        elif thumb_png.exists():
-            self._render_still_fallback_video(str(thumb_png), final_mp4, duration=15.0)
+        if not clips or not self._concat_clips(clips, final_mp4, copy_stream=False):
+            raise RuntimeError("Long documentary could not be assembled")
+        qc = validate_video(str(final_mp4), profile="long", config=self.config)
+        if not qc.get("ok"):
+            raise RuntimeError("Long documentary failed quality checks: " + "; ".join(qc.get("errors") or []))
 
         return {
             "format": "long",
@@ -441,14 +453,19 @@ class MediaFactory:
 
         voice_path = self.stage_dir / f"{stem}_s_{slot_index}.mp3"
         aud, dur = self._synth_voice(short_script, voice_path, fallback_sec=42.0)
+        if not aud:
+            raise RuntimeError("Short has no usable narration audio")
         dur = max(20.0, min(58.0, dur))
 
         sc_copy = dict(picked)
         sc_copy["on_screen_text"] = meta["title"][:65]
         media = self._fetch_scene_media(sc_copy, idx=900 + slot_index)
         ok = self._render_clip_with_motion(media, sc_copy, aud, dur, final_mp4, 1080, 1920)
-        if not ok and thumb_png.exists():
-            self._render_still_fallback_video(str(thumb_png), final_mp4, duration=dur)
+        if not ok:
+            raise RuntimeError("Short render failed")
+        qc = validate_video(str(final_mp4), profile="short", config=self.config)
+        if not qc.get("ok"):
+            raise RuntimeError("Short failed quality checks: " + "; ".join(qc.get("errors") or []))
 
         return {
             "format": "short",

@@ -19,6 +19,7 @@ except Exception:
 from autonomous_publisher.fb_seo import generate_facebook_metadata
 from autonomous_publisher.thumbnail import ThumbnailEngine
 from autonomous_publisher.yt_seo import generate_youtube_metadata
+from src.quality_gate import validate_video
 
 logger = logging.getLogger("yt_auto20.social_publisher")
 
@@ -44,6 +45,7 @@ class SocialPublisher:
         pub_cfg = self.config.get("publishing") if isinstance(self.config.get("publishing"), dict) else {}
         self.yt_enabled = bool(pub_cfg.get("youtube_enabled", True))
         self.fb_enabled = bool(pub_cfg.get("facebook_enabled", True))
+        self.publish_authorized = os.environ.get("ENABLE_PUBLIC_PUBLISHING", "").strip().lower() in {"1", "true", "yes"}
         self.fb_page_id = str(pub_cfg.get("facebook_page_id") or os.environ.get("FB_PAGE_ID") or "").strip()
         self.fb_token = str(pub_cfg.get("facebook_page_token") or os.environ.get("FB_PAGE_ACCESS_TOKEN") or "").strip()
 
@@ -134,10 +136,15 @@ class SocialPublisher:
     ) -> Dict[str, Any]:
         if not self.fb_enabled:
             return {"platform": "facebook", "status": "disabled"}
+        if not self.publish_authorized:
+            return {"platform": "facebook", "status": "blocked_approval", "reason": "ENABLE_PUBLIC_PUBLISHING is not enabled"}
 
         dkey = self._dedup_key("facebook", video_path, title)
         if dkey in self._published_index:
-            return {"platform": "facebook", "status": "skipped_duplicate", "prev": self._published_index[dkey]}
+            previous = self._published_index[dkey]
+            if isinstance(previous, dict) and previous.get("status") == "unknown_outcome":
+                return {"platform": "facebook", "status": "unknown_outcome", "reason": "manual reconciliation required"}
+            return {"platform": "facebook", "status": "skipped_duplicate", "prev": previous}
 
         if not self.fb_page_id or not self.fb_token or requests is None or not os.path.exists(video_path):
             return {
@@ -167,7 +174,7 @@ class SocialPublisher:
                 )
 
         try:
-            resp = self._post_with_retry(_send_fb, retries=2, delay_sec=2.0)
+            resp = self._post_with_retry(_send_fb, retries=1, delay_sec=2.0)
             if resp.status_code in (200, 201):
                 body = resp.json()
                 self._published_index[dkey] = {
@@ -179,7 +186,13 @@ class SocialPublisher:
                 return {"platform": "facebook", "status": "published", "title": title, "response": body}
             return {"platform": "facebook", "status": "queued_retry", "http_status": resp.status_code, "title": title}
         except BaseException as exc:
-            return {"platform": "facebook", "status": "queued_retry", "error": str(exc), "title": title}
+            self._published_index[dkey] = {
+                "status": "unknown_outcome",
+                "attempted_at": datetime.now(timezone.utc).isoformat(),
+                "title": title,
+            }
+            self._save_published_index()
+            return {"platform": "facebook", "status": "unknown_outcome", "reason": "manual reconciliation required", "error": str(exc), "title": title}
 
     def _upload_youtube_thumbnail(self, access_token: str, video_id: str, thumb_path: str) -> bool:
         if not (access_token and video_id and thumb_path and os.path.exists(thumb_path) and requests is not None):
@@ -213,10 +226,15 @@ class SocialPublisher:
     ) -> Dict[str, Any]:
         if not self.yt_enabled:
             return {"platform": "youtube", "status": "disabled"}
+        if not self.publish_authorized:
+            return {"platform": "youtube", "status": "blocked_approval", "reason": "ENABLE_PUBLIC_PUBLISHING is not enabled"}
 
         dkey = self._dedup_key("youtube", video_path, title)
         if dkey in self._published_index:
-            return {"platform": "youtube", "status": "skipped_duplicate", "prev": self._published_index[dkey]}
+            previous = self._published_index[dkey]
+            if isinstance(previous, dict) and previous.get("status") == "unknown_outcome":
+                return {"platform": "youtube", "status": "unknown_outcome", "reason": "manual reconciliation required"}
+            return {"platform": "youtube", "status": "skipped_duplicate", "prev": previous}
 
         client_id = os.environ.get("YOUTUBE_CLIENT_ID", "").strip()
         client_secret = os.environ.get("YOUTUBE_CLIENT_SECRET", "").strip()
@@ -271,7 +289,7 @@ class SocialPublisher:
                         timeout=360,
                     )
 
-            up_resp = self._post_with_retry(_send_yt, retries=2, delay_sec=2.0)
+            up_resp = self._post_with_retry(_send_yt, retries=1, delay_sec=2.0)
             if up_resp.status_code in (200, 201):
                 yt_id = up_resp.json().get("id")
                 thumb_uploaded = self._upload_youtube_thumbnail(access_token, str(yt_id or ""), thumb_path)
@@ -290,13 +308,34 @@ class SocialPublisher:
                 }
             return {"platform": "youtube", "status": "queued_retry", "http_status": up_resp.status_code, "title": title}
         except BaseException as exc:
-            return {"platform": "youtube", "status": "queued_retry", "error": str(exc), "title": title}
+            self._published_index[dkey] = {
+                "status": "unknown_outcome",
+                "attempted_at": datetime.now(timezone.utc).isoformat(),
+                "title": title,
+            }
+            self._save_published_index()
+            return {"platform": "youtube", "status": "unknown_outcome", "reason": "manual reconciliation required", "error": str(exc), "title": title}
 
     def publish_asset(self, item: Dict[str, Any]) -> Dict[str, Any]:
         topic = str(item.get("topic") or (item.get("metadata") or {}).get("title") or "Documentary Episode")
         plan = item.get("plan") if isinstance(item.get("plan"), dict) else None
         hook_style = str(item.get("hook_style") or "high_tension")
         is_short = str(item.get("format") or "long") == "short"
+        v_path = str(item.get("video_path") or "")
+        qc = validate_video(v_path, profile="short" if is_short else "long", config=self.config)
+        if not qc.get("ok"):
+            entry = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "format": item.get("format"),
+                "slot": item.get("slot"),
+                "topic": topic,
+                "video_path": v_path,
+                "quality_check": qc,
+                "youtube": {"platform": "youtube", "status": "blocked_quality"},
+                "facebook": {"platform": "facebook", "status": "blocked_quality"},
+            }
+            self._append_outbox(entry)
+            return entry
 
         provided_meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
         yt_meta = item.get("yt_metadata") if isinstance(item.get("yt_metadata"), dict) else None
@@ -322,7 +361,6 @@ class SocialPublisher:
                 hook_style=hook_style,
             )
 
-        v_path = str(item.get("video_path") or "")
         raw_thumb = str(item.get("thumbnail_path") or "")
         yt_thumb = self._resolve_platform_thumbnail(
             platform="youtube",
@@ -361,6 +399,7 @@ class SocialPublisher:
             "slot": item.get("slot"),
             "topic": topic,
             "video_path": v_path,
+            "quality_check": qc,
             "youtube_thumbnail": yt_thumb,
             "facebook_thumbnail": fb_thumb,
             "youtube_seo": yt_meta,

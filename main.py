@@ -14,6 +14,7 @@ from src.drive import DriveManager
 from src.footage import FootageFetcher
 from src.key_system import KeySystem
 from src.llm_client import LLMClient
+from src.quality_gate import validate_video
 from src.renderer import DocumentaryRenderer
 from src.reserve_manager import ReserveManager
 
@@ -207,6 +208,10 @@ def _run_autonomous_daily_suite(
         v_path = str(item.get("video_path") or "")
         t_path = str(item.get("thumbnail_path") or "")
         if v_path and Path(v_path).exists():
+            qc = validate_video(v_path, profile=str(item.get("format") or "long"), config=config)
+            if not qc.get("ok"):
+                logger.error("Drive storage blocked by quality gate for %s: %s", Path(v_path).name, qc.get("errors"))
+                continue
             try:
                 drive.upload_file(
                     local_path=v_path,
@@ -265,7 +270,12 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
 
     def _build_single_episode(ep_topic: str, ep_stem: str) -> Optional[Dict[str, str]]:
         plan = llm.generate_documentary_plan(ep_topic)
-        return renderer.render_documentary(plan, output_stem=ep_stem)
+        built = renderer.render_documentary(plan, output_stem=ep_stem)
+        video_path = str((built or {}).get("video_path") or "")
+        qc = validate_video(video_path, profile="long", config=config)
+        if not qc.get("ok"):
+            raise RuntimeError("Primary render failed quality checks: " + "; ".join(qc.get("errors") or []))
+        return built
 
     live_built: Optional[Dict[str, str]] = None
     live_failed = False
@@ -359,6 +369,9 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
         result_summary["autonomous_suite"] = {
             "long_videos_produced": suite_summary.get("long_videos_produced", 0),
             "short_videos_produced": suite_summary.get("short_videos_produced", 0),
+            "youtube_published": suite_summary.get("youtube_published", 0),
+            "facebook_published": suite_summary.get("facebook_published", 0),
+            "quality_blocked_items": suite_summary.get("quality_blocked_items", 0),
             "active_fixes": suite_summary.get("active_fixes"),
         }
     except Exception as exc:
@@ -376,7 +389,16 @@ def main() -> None:
     parser.add_argument("--topic", type=str, default=None, help="Optional documentary topic")
     parser.add_argument("--config", type=str, default="config.yaml", help="Path to config.yaml")
     args = parser.parse_args()
-    run_pipeline(topic=args.topic, config_path=args.config)
+    result = run_pipeline(topic=args.topic, config_path=args.config)
+    suite = result.get("autonomous_suite") if isinstance(result.get("autonomous_suite"), dict) else {}
+    has_checked_output = bool(
+        result.get("output_video")
+        or result.get("deployed_from_reserve")
+        or int(suite.get("long_videos_produced") or 0) > 0
+        or int(suite.get("short_videos_produced") or 0) > 0
+    )
+    if not has_checked_output:
+        raise SystemExit("No quality-checked documentary or Short was produced; stopping the workflow.")
 
 
 if __name__ == "__main__":

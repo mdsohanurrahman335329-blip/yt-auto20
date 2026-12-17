@@ -73,11 +73,13 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          ENABLE_PUBLIC_PUBLISHING: "false"
+          REQUESTED_TOPIC: ${{ inputs.topic }}
           PYTHONUNBUFFERED: "1"
         run: |
           mkdir -p /tmp/docu_work
-          if [ -n "${{ inputs.topic }}" ]; then
-            python main.py --topic "${{ inputs.topic }}"
+          if [ -n "$REQUESTED_TOPIC" ]; then
+            python main.py --topic="$REQUESTED_TOPIC"
           else
             python main.py
           fi
