@@ -25,6 +25,21 @@ logger = logging.getLogger("yt_auto20.research")
 OPENALEX_API = "https://api.openalex.org/works"
 CROSSREF_API = "https://api.crossref.org/works"
 USER_AGENT = "yt-auto20-documentary-research/1.0 (public metadata lookup)"
+_QUERY_STOPWORDS = {
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "how", "why", "what", "when", "where",
+    "is", "are", "was", "were", "does", "do", "did", "by", "from", "at", "as", "its", "it", "this", "that",
+}
+
+
+def _query_variants(topic: str) -> List[str]:
+    """Full topic first, then progressively shorter keyword-only searches."""
+    words = [w for w in re.findall(r"[A-Za-z0-9']+", topic) if w.lower() not in _QUERY_STOPWORDS]
+    variants = [topic]
+    for n in (6, 4, 3):
+        candidate = " ".join(words[:n])
+        if len(words) >= 2 and candidate and candidate not in variants:
+            variants.append(candidate)
+    return variants
 
 
 class ResearchError(RuntimeError):
@@ -286,14 +301,23 @@ class ResearchClient:
             raise ResearchError("Topic is too short for source research")
         failures: List[str] = []
         records: List[Dict[str, Any]] = []
-        for label, fn in (("OpenAlex", self._openalex_records), ("Crossref", self._crossref_records)):
-            try:
-                records.extend(fn(clean_topic))
-            except Exception as exc:
-                failures.append(f"{label}: {type(exc).__name__}: {str(exc)[:180]}")
-                logger.warning("%s research search failed: %s", label, exc)
-        sources = self._merge_records(records, max_sources=self.max_results)
-        abstract_count = sum(1 for item in sources if _is_usable_scholarly_abstract(item))
+        sources: List[Dict[str, Any]] = []
+        abstract_count = 0
+        for query in _query_variants(clean_topic):
+            for label, fn in (("OpenAlex", self._openalex_records), ("Crossref", self._crossref_records)):
+                try:
+                    records.extend(fn(query))
+                except Exception as exc:
+                    failures.append(f"{label}[{query}]: {type(exc).__name__}: {str(exc)[:180]}")
+                    logger.warning("%s research search failed for %r: %s", label, query, exc)
+            sources = self._merge_records(records, max_sources=self.max_results)
+            abstract_count = sum(1 for item in sources if _is_usable_scholarly_abstract(item))
+            if validate_research_packet({"sources": sources}, self.min_sources, self.min_abstracts).get("ok"):
+                break
+            logger.info(
+                "Research query %r gave %d sources / %d abstracts; trying a broader variant",
+                query, len(sources), abstract_count,
+            )
         packet: Dict[str, Any] = {
             "schema_version": 1,
             "topic": clean_topic,
