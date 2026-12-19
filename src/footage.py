@@ -27,6 +27,43 @@ BROAD_FALLBACK_QUERIES: List[str] = [
 ]
 
 
+_CC_NAMES = {
+    "cc0": "CC0 1.0",
+    "public_domain": "Public Domain Mark 1.0",
+    "cc_by": "CC BY",
+    "cc_by_sa": "CC BY-SA",
+}
+
+
+def _cc_family(code: str = "", url: str = "") -> str:
+    """Map a license code or URL to an allowlisted family; NC/ND and unknown licenses return 'unknown'."""
+    c = str(code or "").strip().lower().replace("_", "-")
+    u = str(url or "").strip().lower()
+    if c in {"cc0", "zero"} or "creativecommons.org/publicdomain/zero" in u:
+        return "cc0"
+    if c in {"pdm", "publicdomain", "public-domain"} or "creativecommons.org/publicdomain/mark" in u:
+        return "public_domain"
+    if c in {"by-sa", "cc-by-sa"} or "creativecommons.org/licenses/by-sa/" in u:
+        return "cc_by_sa"
+    if c in {"by", "cc-by"} or "creativecommons.org/licenses/by/" in u:
+        return "cc_by"
+    return "unknown"
+
+
+def _cc_license_url(family: str, version: str = "4.0") -> str:
+    return {
+        "cc0": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "public_domain": "https://creativecommons.org/publicdomain/mark/1.0/",
+        "cc_by": f"https://creativecommons.org/licenses/by/{version}/",
+        "cc_by_sa": f"https://creativecommons.org/licenses/by-sa/{version}/",
+    }.get(family, "")
+
+
+def _https(url: Any) -> str:
+    text = str(url or "").strip()
+    return "https://" + text[len("http://"):] if text.lower().startswith("http://") else text
+
+
 class FootageFetcher:
     """Fetches landscape images and videos across free sources without repeating used media."""
 
@@ -43,7 +80,7 @@ class FootageFetcher:
         self.search_all_sources_first_match = bool(f_cfg.get("search_all_sources_first_match", False))
         self.sources: List[str] = [
             str(s).strip().lower()
-            for s in (f_cfg.get("sources") or ["pixabay", "pexels", "nasa", "wikimedia", "internet_archive"])
+            for s in (f_cfg.get("sources") or ["pixabay", "pexels", "nasa", "wikimedia", "internet_archive", "inaturalist", "openverse"])
             if str(s).strip()
         ]
 
@@ -55,6 +92,8 @@ class FootageFetcher:
         self._query_cache: Dict[Tuple[str, str, str], List[Tuple[str, str]]] = {}
         self._failed_urls: Set[str] = set()
         self._asset_metadata: Dict[str, Dict[str, Any]] = {}
+        self._source_failures: Dict[str, int] = {}
+        self._disabled_sources: Set[str] = set()
 
     def _remember_asset(
         self,
@@ -80,6 +119,31 @@ class FootageFetcher:
             "creator": str(creator or ""),
             "attribution": str(attribution or ""),
         }
+
+    def _get_json(self, url: str, params: Optional[Dict[str, Any]], source: str) -> Optional[Any]:
+        """GET JSON from a keyless provider; log why it failed and stop using a provider that keeps failing."""
+        if requests is None or source in self._disabled_sources:
+            return None
+        try:
+            r = requests.get(
+                url,
+                params=params,
+                headers={"User-Agent": "yt-auto20-documentary-bot/1.0"},
+                timeout=self.timeout_seconds,
+            )
+            if r.status_code != 200:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            data = r.json()
+            self._source_failures[source] = 0
+            return data
+        except Exception as exc:
+            count = self._source_failures.get(source, 0) + 1
+            self._source_failures[source] = count
+            logger.warning("Footage source '%s' request failed (%d/3): %s", source, count, str(exc)[:160])
+            if count >= 3:
+                self._disabled_sources.add(source)
+                logger.warning("Footage source '%s' disabled for the rest of this run", source)
+            return None
 
     @staticmethod
     def sanitize_query(query: str) -> str:
@@ -135,7 +199,8 @@ class FootageFetcher:
             self.used_paths.add(str(out_path))
             return str(out_path)
 
-        max_bytes = 35 * 1024 * 1024 if safe_ext == ".mp4" else 15 * 1024 * 1024
+        is_video_ext = safe_ext.lower() in {".mp4", ".webm", ".mov"}
+        max_bytes = 35 * 1024 * 1024 if is_video_ext else 15 * 1024 * 1024
         try:
             resp = requests.get(
                 url,
@@ -146,14 +211,27 @@ class FootageFetcher:
             if resp.status_code != 200:
                 self._failed_urls.add(url)
                 return None
+            try:
+                declared = int((resp.headers or {}).get("Content-Length") or 0)
+            except (TypeError, ValueError):
+                declared = 0
+            if declared > max_bytes:
+                self._failed_urls.add(url)
+                return None
             total_bytes = 0
+            too_big = False
             with open(out_path, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=65536):
                     if chunk:
                         f.write(chunk)
                         total_bytes += len(chunk)
                         if total_bytes > max_bytes:
+                            too_big = True
                             break
+            if too_big:  # a truncated video/image is corrupt, so reject it instead of using it
+                out_path.unlink(missing_ok=True)
+                self._failed_urls.add(url)
+                return None
             if total_bytes < 2048:
                 out_path.unlink(missing_ok=True)
                 self._failed_urls.add(url)
@@ -290,40 +368,52 @@ class FootageFetcher:
             return []
 
     def _search_nasa(self, query: str, media_type: str) -> List[Tuple[str, str]]:
-        if requests is None or media_type != "image":
-            return []
-        try:
-            r = requests.get(
-                f"https://images-api.nasa.gov/search?q={quote(query)}&media_type=image",
-                timeout=self.timeout_seconds,
+        """NASA Image and Video Library (no key). NASA-credited media is generally not copyrighted."""
+        mt = "video" if media_type == "video" else "image"
+        data = self._get_json("https://images-api.nasa.gov/search", {"q": query, "media_type": mt}, "nasa")
+        items = ((((data or {}).get("collection") or {}).get("items")) or [])[: self.per_source_limit * 4]
+        prefs = (
+            ("~large.mp4", "~medium.mp4", "~orig.mp4", "~small.mp4", "~mobile.mp4")
+            if mt == "video"
+            else ("~large.jpg", "~medium.jpg", "~orig.jpg", "~large.png", "~orig.png")
+        )
+        out: List[Tuple[str, str]] = []
+        for item in items:
+            if len(out) >= self.per_source_limit:
+                break
+            if not isinstance(item, dict):
+                continue
+            data_items = item.get("data") or []
+            meta = data_items[0] if data_items and isinstance(data_items[0], dict) else {}
+            # Only NASA-credited items: third-party material can appear in the library.
+            if not str(meta.get("center") or "").strip():
+                continue
+            manifest_url = _https(item.get("href"))
+            if not manifest_url.startswith("https://"):
+                continue
+            files = self._get_json(manifest_url, None, "nasa")
+            urls = [_https(u) for u in files] if isinstance(files, list) else []
+            chosen = ""
+            for suffix in prefs:
+                chosen = next((u for u in urls if u.lower().endswith(suffix)), "")
+                if chosen:
+                    break
+            if not chosen:
+                continue
+            nasa_id = str(meta.get("nasa_id") or "")
+            self._remember_asset(
+                "nasa", chosen, nasa_id, f"https://images.nasa.gov/details/{quote(nasa_id)}",
+                "Public Domain (NASA media usage guidelines)",
+                "https://www.nasa.gov/nasa-brand-center/images-and-media/", "public_domain",
+                creator=str(meta.get("photographer") or meta.get("secondary_creator") or meta.get("center") or "NASA"),
             )
-            if r.status_code != 200:
-                return []
-            items = (((r.json().get("collection") or {}).get("items")) or [])[: self.per_source_limit]
-            out: List[Tuple[str, str]] = []
-            for item in items:
-                links = item.get("links") or []
-                data_items = item.get("data") or []
-                metadata = data_items[0] if data_items and isinstance(data_items[0], dict) else {}
-                for lk in links:
-                    href = str(lk.get("href") or "")
-                    if href and href.lower().endswith((".jpg", ".jpeg", ".png")):
-                        # NASA's API result alone does not prove a reusable license.
-                        self._remember_asset(
-                            "nasa", href, metadata.get("nasa_id"), metadata.get("nasa_id"),
-                            str(metadata.get("license") or ""), str(metadata.get("license_url") or ""),
-                            "public_domain" if "public domain" in str(metadata.get("license") or "").lower() else "unknown",
-                            creator=str(metadata.get("photographer") or metadata.get("center") or ""),
-                        )
-                        out.append((href, ".jpg"))
-                        break
-            return out
-        except Exception:
-            return []
+            out.append((chosen, ".mp4" if mt == "video" else ".jpg"))
+        return out
 
     def _search_wikimedia(self, query: str, media_type: str) -> List[Tuple[str, str]]:
-        if requests is None or media_type == "video":
+        if requests is None or "wikimedia" in self._disabled_sources:
             return []
+        want_video = media_type == "video"
         try:
             r = requests.get(
                 "https://commons.wikimedia.org/w/api.php",
@@ -332,7 +422,7 @@ class FootageFetcher:
                     "format": "json",
                     "generator": "search",
                     "gsrnamespace": 6,
-                    "gsrsearch": query,
+                    "gsrsearch": f"{query} filetype:video" if want_video else query,
                     "gsrlimit": self.per_source_limit,
                     "prop": "imageinfo",
                     "iiprop": "url|size|extmetadata",
@@ -353,7 +443,9 @@ class FootageFetcher:
                     h = int(info.get("height") or 0)
                     if self.prefer_landscape and w and h and w < h:
                         continue
-                    if url.lower().endswith((".jpg", ".jpeg", ".png")):
+                    if want_video and (w and w < self.min_width):
+                        continue
+                    if url.lower().endswith((".webm",) if want_video else (".jpg", ".jpeg", ".png")):
                         extmeta = info.get("extmetadata") or {}
                         def meta_text(key: str) -> str:
                             value = extmeta.get(key) or {}
@@ -378,17 +470,148 @@ class FootageFetcher:
                             "wikimedia", url, page.get("pageid"), page_url, license_name,
                             license_url, family, creator=creator, attribution=meta_text("AttributionRequired"),
                         )
-                        out.append((url, ".jpg"))
+                        out.append((url, ".webm" if want_video else ".jpg"))
                         break
             return out
         except Exception:
             return []
+
+    # ------------------------------------------------------------------ keyless providers
+    def _search_internet_archive(self, query: str, media_type: str) -> List[Tuple[str, str]]:
+        """Internet Archive moving images that carry an explicit Creative Commons / public-domain license URL."""
+        if media_type != "video":
+            return []
+        base = f"({query}) AND mediatype:(movies)"
+        params = {
+            "fl[]": ["identifier", "title", "creator", "licenseurl"],
+            "rows": self.per_source_limit * 8,
+            "sort[]": "downloads desc",
+            "output": "json",
+        }
+        data = self._get_json("https://archive.org/advancedsearch.php", {**params, "q": base + " AND licenseurl:[* TO *]"}, "internet_archive")
+        docs = ((data or {}).get("response") or {}).get("docs") or []
+        if not docs:
+            data = self._get_json("https://archive.org/advancedsearch.php", {**params, "q": base}, "internet_archive")
+            docs = ((data or {}).get("response") or {}).get("docs") or []
+        max_bytes = 35 * 1024 * 1024
+        out: List[Tuple[str, str]] = []
+        for doc in docs:
+            if len(out) >= self.per_source_limit:
+                break
+            if not isinstance(doc, dict):
+                continue
+            lic = _https(doc.get("licenseurl") if not isinstance(doc.get("licenseurl"), list) else (doc.get("licenseurl") or [""])[0])
+            family = _cc_family(url=lic)
+            ident = str(doc.get("identifier") or "").strip()
+            creator = doc.get("creator")
+            creator = ", ".join(str(c) for c in creator) if isinstance(creator, list) else str(creator or "")
+            if not ident or family == "unknown" or not lic.startswith("https://"):
+                continue
+            if family in {"cc_by", "cc_by_sa"} and not creator.strip():
+                continue
+            meta = self._get_json(f"https://archive.org/metadata/{quote(ident)}", None, "internet_archive")
+            best_name, best_size = "", 0
+            for f in ((meta or {}).get("files") or []):
+                name = str(f.get("name") or "") if isinstance(f, dict) else ""
+                try:
+                    size = int(f.get("size") or 0) if isinstance(f, dict) else 0
+                except (TypeError, ValueError):
+                    size = 0
+                if name.lower().endswith(".mp4") and 0 < size <= max_bytes and size > best_size:
+                    best_name, best_size = name, size
+            if not best_name:
+                continue
+            url = f"https://archive.org/download/{quote(ident)}/{quote(best_name)}"
+            self._remember_asset(
+                "internet_archive", url, ident, f"https://archive.org/details/{quote(ident)}",
+                _CC_NAMES[family], lic, family, creator=creator,
+            )
+            out.append((url, ".mp4"))
+        return out
+
+    def _search_openverse(self, query: str, media_type: str) -> List[Tuple[str, str]]:
+        """Openverse (no key): CC0 / public domain / CC BY / CC BY-SA images from many collections."""
+        if media_type == "video":
+            return []
+        data = self._get_json(
+            "https://api.openverse.org/v1/images/",
+            {"q": query, "license": "cc0,pdm,by,by-sa", "page_size": self.per_source_limit * 4, "aspect_ratio": "wide"},
+            "openverse",
+        )
+        out: List[Tuple[str, str]] = []
+        for item in ((data or {}).get("results") or []):
+            if len(out) >= self.per_source_limit:
+                break
+            if not isinstance(item, dict):
+                continue
+            url = _https(item.get("url"))
+            lic_url = _https(item.get("license_url"))
+            family = _cc_family(code=str(item.get("license") or ""), url=lic_url)
+            creator = str(item.get("creator") or "").strip()
+            width = int(item.get("width") or 0)
+            landing = _https(item.get("foreign_landing_url"))
+            if family == "unknown" or not url.startswith("https://") or not landing.startswith("https://"):
+                continue
+            if not lic_url.startswith("https://"):
+                lic_url = _cc_license_url(family, str(item.get("license_version") or "4.0"))
+            if width < self.min_width or url.lower().split("?")[0].rsplit(".", 1)[-1] not in {"jpg", "jpeg", "png"}:
+                continue
+            if family in {"cc_by", "cc_by_sa"} and not creator:
+                continue
+            self._remember_asset(
+                "openverse", url, item.get("id"), landing,
+                _CC_NAMES[family], lic_url, family, creator=creator,
+                attribution=str(item.get("attribution") or ""),
+            )
+            out.append((url, ".jpg"))
+        return out
+
+    def _search_inaturalist(self, query: str, media_type: str) -> List[Tuple[str, str]]:
+        """iNaturalist research-grade wildlife photos with an open license (no key)."""
+        if media_type == "video":
+            return []
+        lic = "cc0,cc-by,cc-by-sa"
+        data = self._get_json(
+            "https://api.inaturalist.org/v1/observations",
+            {"q": query, "photos": "true", "license": lic, "photo_license": lic,
+             "quality_grade": "research", "order_by": "votes", "per_page": self.per_source_limit * 4},
+            "inaturalist",
+        )
+        out: List[Tuple[str, str]] = []
+        for obs in ((data or {}).get("results") or []):
+            if len(out) >= self.per_source_limit:
+                break
+            for photo in (obs.get("photos") or []) if isinstance(obs, dict) else []:
+                code = str(photo.get("license_code") or "").lower()
+                family = _cc_family(code=code)
+                src = _https(photo.get("url"))
+                dims = photo.get("original_dimensions") or {}
+                if family == "unknown" or "/square." not in src:
+                    continue
+                if dims and int(dims.get("width") or 0) < self.min_width:
+                    continue
+                url = src.replace("/square.", "/original.")
+                if url.lower().rsplit(".", 1)[-1] not in {"jpg", "jpeg", "png"}:
+                    continue
+                creator = str(((obs.get("user") or {}).get("login")) or photo.get("attribution") or "").strip()
+                if family in {"cc_by", "cc_by_sa"} and not creator:
+                    continue
+                self._remember_asset(
+                    "inaturalist", url, photo.get("id"), _https(obs.get("uri")),
+                    _CC_NAMES[family], _cc_license_url(family), family,
+                    creator=creator, attribution=str(photo.get("attribution") or ""),
+                )
+                out.append((url, ".jpg"))
+                break
+        return out
 
     def _search_source(self, source: str, query: str, media_type: str) -> List[Tuple[str, str]]:
         cache_key = (source, media_type, query.lower())
         if cache_key in self._query_cache:
             return self._query_cache[cache_key]
 
+        if source in self._disabled_sources:
+            return []
         if source == "pexels":
             res = self._search_pexels(query, media_type)
         elif source == "pixabay":
@@ -397,6 +620,12 @@ class FootageFetcher:
             res = self._search_nasa(query, media_type)
         elif source == "wikimedia":
             res = self._search_wikimedia(query, media_type)
+        elif source == "internet_archive":
+            res = self._search_internet_archive(query, media_type)
+        elif source == "openverse":
+            res = self._search_openverse(query, media_type)
+        elif source == "inaturalist":
+            res = self._search_inaturalist(query, media_type)
         else:
             res = []
 
