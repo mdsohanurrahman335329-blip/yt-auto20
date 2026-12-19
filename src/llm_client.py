@@ -337,7 +337,34 @@ class LLMClient:
         single_model = str(p_cfg.get("model") or "").strip()
         if single_model:
             return [single_model, *default_models]
-        return list(default_models)
+
+        discovered: List[str] = []
+        model_map = getattr(self.key_manager, "models_by_provider", None)
+        if isinstance(model_map, dict):
+            raw_models = model_map.get(provider)
+            if isinstance(raw_models, list):
+                discovered = [str(model).strip() for model in raw_models if str(model).strip()]
+
+        # Prefer a small set of live-discovered chat models, but retain the
+        # baked-in list as a fallback when discovery is stale or unavailable.
+        max_discovered = max(0, min(8, int(p_cfg.get("discovered_model_candidates") or 3)))
+        max_candidates = max(1, min(12, int(p_cfg.get("max_model_candidates") or (max_discovered + len(default_models)))))
+        ordered = discovered[:max_discovered] + list(default_models) + discovered[max_discovered:]
+        result: List[str] = []
+        seen: set[str] = set()
+        for model in ordered:
+            cleaned = str(model).strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                result.append(cleaned)
+            if len(result) >= max_candidates:
+                break
+        return result or list(default_models)
+
+    @staticmethod
+    def _status_code_from_error(message: str) -> Optional[int]:
+        match = re.search(r"\b(?:HTTP|status)\s*(?:code\s*)?[:=]?\s*(\d{3})\b", str(message), flags=re.IGNORECASE)
+        return int(match.group(1)) if match else None
 
     def _report_key_outcome(self, provider: str, key: str, ok: bool, status_code: Optional[int] = None) -> None:
         if self.key_manager is None:
@@ -512,8 +539,9 @@ class LLMClient:
                 except BaseException as exc:
                     msg = str(exc)
                     errors.append(f"{provider}: {msg}")
-                    is_quota = "429" in msg or "quota" in msg.lower()
-                    self._report_key_outcome(provider, key, ok=False, status_code=429 if is_quota else 500)
+                    status_code = self._status_code_from_error(msg)
+                    is_quota = status_code == 429 or "quota" in msg.lower()
+                    self._report_key_outcome(provider, key, ok=False, status_code=status_code)
                     if not is_quota:
                         provider_all_quota = False
 
