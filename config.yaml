@@ -139,6 +139,8 @@ footage:
     - "nasa"
     - "wikimedia"
     - "internet_archive"
+    - "inaturalist"
+    - "openverse"
 
 thumbnail:
   use_ai_art: true
