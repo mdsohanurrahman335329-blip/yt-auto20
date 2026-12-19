@@ -1,12 +1,14 @@
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from src.quality_gate import validate_video
+from src.quality_gate import _visual_scan, validate_video
 
 
 class NarrationFailureTests(unittest.TestCase):
@@ -29,6 +31,38 @@ class NarrationFailureTests(unittest.TestCase):
         ):
             audio_path, _ = factory._synth_voice("Narration text", Path(temp_dir) / "scene.mp3", 12.0)
         self.assertIsNone(audio_path)
+
+
+class CompositionRegressionTests(unittest.TestCase):
+    def test_graphic_card_lines_wrap_to_the_available_pixel_width(self):
+        from PIL import Image, ImageDraw, ImageFont
+        from src.renderer import DocumentaryRenderer
+
+        draw = ImageDraw.Draw(Image.new("RGB", (1280, 720)))
+        font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 40)
+        text = "A long galaxy-rotation headline and explanatory text that must remain inside the rendered frame"
+        lines = DocumentaryRenderer._wrap_text_by_pixels(draw, text, font, 1060)
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(all(draw.textbbox((0, 0), line, font=font)[2] <= 1060 for line in lines))
+
+    def test_portrait_short_composition_keeps_full_landscape_frame(self):
+        from autonomous_publisher.media_factory import MediaFactory
+
+        expression = MediaFactory._portrait_composite_filter(30)
+        self.assertIn("[0:v]split=2[background][foreground]", expression)
+        self.assertIn("boxblur=24:12", expression)
+        self.assertIn("force_original_aspect_ratio=decrease[foreground_fit]", expression)
+        self.assertIn("overlay=(W-w)/2:(H-h)/2", expression)
+        self.assertEqual(expression.count("crop=1080:1920"), 1)  # Background only; foreground remains uncropped.
+
+    def test_subtitle_filters_use_the_native_video_canvas(self):
+        from src.renderer import DocumentaryRenderer
+
+        renderer = object.__new__(DocumentaryRenderer)
+        renderer.width = 1280
+        renderer.height = 720
+        long_filter = renderer._subtitle_filter("captions.srt")
+        self.assertIn("original_size=1280x720", long_filter)
 
 
 class QualityGateTests(unittest.TestCase):
@@ -90,6 +124,167 @@ class QualityGateTests(unittest.TestCase):
             result = validate_video(str(Path(self.temp_dir.name) / "missing.mp4"), profile="short")
         self.assertFalse(result["ok"])
         run_mock.assert_not_called()
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg/ffprobe unavailable")
+class RealFfmpegVisualDefectTests(unittest.TestCase):
+    def _make_clip(self, root, name, source, duration):
+        path = Path(root) / name
+        subprocess.run([
+            "ffmpeg", "-y", "-f", "lavfi", "-i", f"{source}:rate=10:duration={duration}",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", str(path),
+        ], check=True, capture_output=True, timeout=60)
+        return path
+
+    def test_black_interval_is_reported(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            clip = self._make_clip(temp_dir, "black.mp4", "color=c=black:size=160x90", 3)
+            result = _visual_scan(clip, 3.0, {"quality_control": {"visual_scan": {
+                "enabled": True, "sample_fps": 2, "scale_width": 160,
+                "black_min_seconds": 1.0, "black_pixel_threshold": 0.1,
+                "freeze_min_seconds": 8.0,
+            }}})
+            self.assertFalse(result["ok"])
+            self.assertTrue(any("black-frame" in error for error in result["errors"]), result)
+
+    def test_frozen_nonblack_interval_is_reported(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            clip = self._make_clip(temp_dir, "frozen.mp4", "color=c=blue:size=160x90", 4)
+            result = _visual_scan(clip, 4.0, {"quality_control": {"visual_scan": {
+                "enabled": True, "sample_fps": 2, "scale_width": 160,
+                "black_min_seconds": 1.0, "black_pixel_threshold": 0.1,
+                "freeze_min_seconds": 2.0,
+            }}})
+            self.assertFalse(result["ok"])
+            self.assertTrue(any("frozen-frame" in error for error in result["errors"]), result)
+
+    def test_corrupt_video_fails_decode_scan(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            corrupt = Path(temp_dir) / "corrupt.mp4"
+            corrupt.write_bytes(b"not-an-mp4" * 1024)
+            result = _visual_scan(corrupt, 5.0, {"quality_control": {"visual_scan": {"enabled": True}}})
+            self.assertFalse(result["ok"])
+            self.assertTrue(any("undecodable/corrupt" in error for error in result["errors"]), result)
+
+    def test_generated_soundscape_mix_has_digital_headroom(self):
+        from src.voice import SOUND_PROFILES, VoiceEngine
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "voice.wav"
+            mixed = root / "mixed.wav"
+            subprocess.run([
+                "ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=4:sample_rate=44100",
+                "-c:a", "pcm_s16le", str(source),
+            ], check=True, capture_output=True, timeout=30)
+            engine = VoiceEngine({"project": {"work_dir": temp_dir}, "voice": {"sample_rate": 44100}})
+            self.assertTrue(engine._mix_soundscape_wav(source, mixed, SOUND_PROFILES[0]))
+            analysis = subprocess.run([
+                "ffmpeg", "-hide_banner", "-i", str(mixed), "-af", "volumedetect", "-f", "null", "-",
+            ], capture_output=True, text=True, timeout=30)
+            import re
+            match = re.search(r"max_volume:\s*(-?[\d.]+) dB", analysis.stderr)
+            self.assertIsNotNone(match, analysis.stderr)
+            self.assertLess(float(match.group(1)), -0.1)
+
+    def test_renderer_keeps_still_graphics_moving_without_freeze(self):
+        from src.renderer import DocumentaryRenderer, _probe_media_duration
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config = {
+                "project": {"work_dir": temp_dir},
+                "render": {
+                    "output_width": 1280, "output_height": 720, "fps": 10,
+                    "video_codec": "libx264", "audio_codec": "aac", "crf": 28,
+                    "preset": "ultrafast", "cinematic_grade_enabled": True,
+                },
+                "quality_control": {"visual_scan": {
+                    "enabled": True, "sample_fps": 2, "scale_width": 320,
+                    "black_min_seconds": 1.0, "black_pixel_threshold": 0.1,
+                    "freeze_min_seconds": 4.0, "freeze_noise_db": "-50dB",
+                }},
+            }
+            audio = root / "tone.wav"
+            subprocess.run([
+                "ffmpeg", "-y", "-f", "lavfi", "-i", "sine=frequency=220:duration=12:sample_rate=44100",
+                "-c:a", "pcm_s16le", str(audio),
+            ], check=True, capture_output=True, timeout=30)
+            renderer = DocumentaryRenderer(config)
+            scene = {
+                "visual_mode": "graphic", "visual_type": "board_sketch", "stage": "evidence",
+                "on_screen_text": "Observed motion", "board_lines": [
+                    "Galaxy rotation curve", "Visible stellar disk", "Outer stars and gravity",
+                ],
+            }
+            clip = renderer._build_scene_clip(scene, 1, str(audio), 12.0)
+            self.assertTrue(clip and Path(clip).is_file())
+            scan = _visual_scan(Path(clip), _probe_media_duration(clip), config)
+            self.assertTrue(scan["ok"], scan)
+
+    def test_transition_assembly_limits_encoded_audio_peaks(self):
+        from src.renderer import DocumentaryRenderer
+        import re
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            clips = []
+            for index, color in enumerate(("navy", "orange")):
+                clip = root / f"loud{index}.mp4"
+                subprocess.run([
+                    "ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c={color}:size=320x180:rate=10:duration=2",
+                    "-f", "lavfi", "-i", "sine=frequency=220:duration=2:sample_rate=44100,volume=8",
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    "-shortest", str(clip),
+                ], check=True, capture_output=True, timeout=45)
+                clips.append(str(clip))
+            renderer = object.__new__(DocumentaryRenderer)
+            renderer.transition_seconds = 0.25
+            renderer.video_codec = "libx264"
+            renderer.audio_codec = "aac"
+            renderer.preset = "ultrafast"
+            renderer.crf = 30
+            output = root / "limited.mp4"
+            self.assertTrue(renderer._assemble_transition_clips(clips, output))
+            analysis = subprocess.run([
+                "ffmpeg", "-hide_banner", "-i", str(output), "-map", "0:a:0",
+                "-af", "volumedetect", "-f", "null", "-",
+            ], capture_output=True, text=True, timeout=60)
+            match = re.search(r"max_volume:\s*(-?[\d.]+) dB", analysis.stderr)
+            self.assertIsNotNone(match, analysis.stderr)
+            self.assertLess(float(match.group(1)), -1.5, analysis.stderr)
+
+    def test_renderer_fadeblack_transition_assembles_matching_video_and_audio(self):
+        from src.renderer import DocumentaryRenderer, _probe_media_duration
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            clips = []
+            for index, color in enumerate(("navy", "orange")):
+                clip = root / f"clip{index}.mp4"
+                subprocess.run([
+                    "ffmpeg", "-y", "-f", "lavfi", "-i", f"color=c={color}:size=320x180:rate=10:duration=2",
+                    "-f", "lavfi", "-i", "sine=frequency={}:duration=2:sample_rate=44100".format(220 + index * 110),
+                    "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    "-shortest", str(clip),
+                ], check=True, capture_output=True, timeout=45)
+                clips.append(str(clip))
+            renderer = object.__new__(DocumentaryRenderer)
+            renderer.transition_seconds = 0.25
+            renderer.video_codec = "libx264"
+            renderer.audio_codec = "aac"
+            renderer.preset = "ultrafast"
+            renderer.crf = 30
+            output = root / "transition.mp4"
+            self.assertTrue(renderer._assemble_transition_clips(clips, output))
+            duration = _probe_media_duration(str(output), fallback=0)
+            self.assertGreater(duration, 3.6)
+            self.assertLess(duration, 3.9)
+            probe = subprocess.run([
+                "ffprobe", "-v", "error", "-show_entries", "stream=codec_type", "-of", "csv=p=0", str(output),
+            ], check=True, capture_output=True, text=True)
+            self.assertIn("video", probe.stdout)
+            self.assertIn("audio", probe.stdout)
 
 
 class PublisherGateTests(unittest.TestCase):

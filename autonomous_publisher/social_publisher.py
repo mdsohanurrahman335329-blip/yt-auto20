@@ -20,6 +20,7 @@ from autonomous_publisher.fb_seo import generate_facebook_metadata
 from autonomous_publisher.thumbnail import ThumbnailEngine
 from autonomous_publisher.yt_seo import generate_youtube_metadata
 from src.quality_gate import validate_video
+from src.content_quality import validate_content_package
 
 logger = logging.getLogger("yt_auto20.social_publisher")
 
@@ -126,6 +127,37 @@ class SocialPublisher:
                 hook_style=hook_style,
             )
         return built or existing_thumb or ""
+
+    @staticmethod
+    def _append_source_credits(description: str, plan: Optional[Dict[str, Any]], rights_manifest_path: Any, limit: int) -> str:
+        lines: List[str] = []
+        packet = plan.get("research_packet") if isinstance(plan, dict) else None
+        for source in (packet.get("sources") or []) if isinstance(packet, dict) else []:
+            if not isinstance(source, dict):
+                continue
+            title = " ".join(str(source.get("title") or "Research source").split())[:120]
+            url = str(source.get("url") or "").strip()
+            if url.startswith("https://"):
+                lines.append(f"Research: {title} — {url}")
+        try:
+            manifest = json.loads(Path(str(rights_manifest_path)).read_text(encoding="utf-8"))
+            for asset in manifest.get("assets") or []:
+                if not isinstance(asset, dict):
+                    continue
+                url = str(asset.get("source_url") or "").strip()
+                license_url = str(asset.get("license_url") or "").strip()
+                creator = " ".join(str(asset.get("creator") or asset.get("provider") or "Visual asset").split())[:100]
+                if url.startswith("https://") and license_url.startswith("https://"):
+                    lines.append(f"Visual: {creator} — {url} (License: {license_url})")
+        except (OSError, ValueError, TypeError):
+            pass
+        if not lines:
+            return str(description or "")[:limit]
+        footer = "\n\nSources and visual credits:\n" + "\n".join(lines)
+        base = str(description or "").strip()
+        if len(footer) >= limit:
+            return footer[:limit]
+        return base[: max(0, limit - len(footer))] + footer
 
     def _publish_facebook_video(
         self,
@@ -337,6 +369,30 @@ class SocialPublisher:
             self._append_outbox(entry)
             return entry
 
+        packet = plan.get("research_packet") if isinstance(plan, dict) else None
+        content_qc = validate_content_package(
+            plan=plan,
+            research_packet=packet,
+            rights_manifest=item.get("rights_manifest_path"),
+            subtitle_path=item.get("subtitle_path"),
+            expected_duration=(qc.get("details") or {}).get("duration_seconds"),
+            profile="short" if is_short else "long",
+        )
+        if not content_qc.get("ok"):
+            entry = {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "format": item.get("format"),
+                "slot": item.get("slot"),
+                "topic": topic,
+                "video_path": v_path,
+                "quality_check": qc,
+                "content_quality_check": content_qc,
+                "youtube": {"platform": "youtube", "status": "blocked_quality"},
+                "facebook": {"platform": "facebook", "status": "blocked_quality"},
+            }
+            self._append_outbox(entry)
+            return entry
+
         provided_meta = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
         yt_meta = item.get("yt_metadata") if isinstance(item.get("yt_metadata"), dict) else None
         fb_meta = item.get("fb_metadata") if isinstance(item.get("fb_metadata"), dict) else None
@@ -360,6 +416,13 @@ class SocialPublisher:
                 is_reel=is_short,
                 hook_style=hook_style,
             )
+
+        yt_meta["description"] = self._append_source_credits(
+            yt_meta.get("description") or "", plan, item.get("rights_manifest_path"), 4900,
+        )
+        fb_meta["description"] = self._append_source_credits(
+            fb_meta.get("description") or "", plan, item.get("rights_manifest_path"), 2000,
+        )
 
         raw_thumb = str(item.get("thumbnail_path") or "")
         yt_thumb = self._resolve_platform_thumbnail(
@@ -400,6 +463,7 @@ class SocialPublisher:
             "topic": topic,
             "video_path": v_path,
             "quality_check": qc,
+            "content_quality_check": content_qc,
             "youtube_thumbnail": yt_thumb,
             "facebook_thumbnail": fb_thumb,
             "youtube_seo": yt_meta,

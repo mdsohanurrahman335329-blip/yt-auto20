@@ -418,7 +418,9 @@ class ThumbnailEngine:
                         cropped = resized.crop((left_x, top_y, left_x + width, top_y + height))
                         cropped = ImageEnhance.Contrast(cropped).enhance(1.22)
                         cropped = ImageEnhance.Color(cropped).enhance(1.18)
-                        cropped = cropped.filter(ImageFilter.SHARPEN)
+                        # Documentary frames often contain captions or graphic labels; soften
+                        # them before using the frame as a thumbnail backdrop to prevent clipped text.
+                        cropped = cropped.filter(ImageFilter.GaussianBlur(radius=10))
                         canvas.paste(cropped, (0, 0))
                 except Exception:
                     pass

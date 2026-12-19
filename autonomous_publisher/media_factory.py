@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import math
 import os
 import re
@@ -14,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from autonomous_publisher.metadata_studio import MetadataAndThumbnailStudio
 from autonomous_publisher.retention_brain import RetentionBrain
 from src.quality_gate import validate_video
+from src.content_quality import validate_content_package, validate_thumbnail, write_srt
 
 try:
     from src.footage import FootageFetcher
@@ -106,8 +108,13 @@ class MediaFactory:
         self.acodec = str(r_cfg.get("audio_codec") or "aac")
         self.crf = int(r_cfg.get("crf") or 21)
         self.preset = str(r_cfg.get("preset") or "medium")
+        self.cinematic_grade_enabled = bool(r_cfg.get("cinematic_grade_enabled", True))
+        self.asset_records: List[Dict[str, Any]] = []
+        self.voice_records: List[Dict[str, Any]] = []
+        self._last_voice_meta: Dict[str, Any] = {}
 
     def _synth_voice(self, text: str, out_mp3: Path, fallback_sec: float) -> Tuple[Optional[str], float]:
+        self._last_voice_meta = {"cues": [], "boundary_transcript": "", "alignment_mode": "unverified"}
         if self.voice is not None:
             for fn_name in ("synthesize", "generate_audio", "speak", "text_to_speech"):
                 fn = getattr(self.voice, fn_name, None)
@@ -122,6 +129,11 @@ class MediaFactory:
                             cand = str(res.get("audio_path") or res.get("path") or out_mp3)
                             if res.get("duration_seconds") is not None:
                                 hinted_dur = float(res["duration_seconds"])
+                            self._last_voice_meta = {
+                                "cues": list(res.get("cues") or []),
+                                "boundary_transcript": str(res.get("boundary_transcript") or ""),
+                                "alignment_mode": str(res.get("alignment_mode") or "unverified"),
+                            }
                         elif res is not None:
                             audio_attr = getattr(res, "audio_path", None) or getattr(res, "path", None)
                             if audio_attr:
@@ -129,6 +141,11 @@ class MediaFactory:
                             dur_attr = getattr(res, "duration_seconds", None)
                             if dur_attr is not None:
                                 hinted_dur = float(dur_attr)
+                            self._last_voice_meta = {
+                                "cues": list(getattr(res, "cues", []) or []),
+                                "boundary_transcript": str(getattr(res, "boundary_transcript", "") or ""),
+                                "alignment_mode": str(getattr(res, "alignment_mode", "unverified") or "unverified"),
+                            }
 
                         if os.path.exists(cand) and os.path.getsize(cand) > 512:
                             probed = _probe_seconds(cand, hinted_dur if hinted_dur and hinted_dur > 0.5 else fallback_sec)
@@ -142,6 +159,8 @@ class MediaFactory:
     def _fetch_scene_media(self, scene: Dict[str, Any], idx: int) -> Optional[str]:
         if self.footage is None:
             return None
+        if str(scene.get("visual_mode") or "").lower() == "graphic":
+            return None
         v_type = str(scene.get("visual_type") or "parallax_25d")
         query = str(scene.get("footage_query") or "documentary landscape").strip()
         fallbacks = list(scene.get("fallback_queries") or [])
@@ -151,6 +170,17 @@ class MediaFactory:
             prefer_order = ("image", "video")
 
         for m_type in prefer_order:
+            if str(scene.get("visual_mode") or "").lower() in {"broll", "stock", "archive"}:
+                fetch_with_rights = getattr(self.footage, "fetch_media_with_provenance", None)
+                if not callable(fetch_with_rights):
+                    continue
+                found = fetch_with_rights(query=query, media_type=m_type, fallback_queries=fallbacks)
+                if found:
+                    local_path, provenance = found
+                    provenance["scene_id"] = str(scene.get("scene_number") or idx)
+                    self.asset_records.append(provenance)
+                    return local_path
+                continue
             found = self.footage.fetch_media(query=query, media_type=m_type, fallback_queries=fallbacks)
             if found and os.path.exists(found):
                 return found
@@ -176,6 +206,9 @@ class MediaFactory:
 
         src_path = media_path
         if not src_path or not os.path.exists(src_path):
+            if str(scene.get("visual_mode") or "").lower() in {"broll", "stock", "archive"}:
+                logger.error("No rights-verified footage for B-roll scene; refusing slide fallback")
+                return False
             slide_png = out_mp4.with_suffix(".png")
             if self.long_renderer is not None and hasattr(self.long_renderer, "_create_graphic_slide"):
                 src_path = self.long_renderer._create_graphic_slide(scene, slide_png)
@@ -218,6 +251,9 @@ class MediaFactory:
                     f"zoompan=z='min(zoom+0.0008,1.15)':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)*(0.5+0.3*cos(on/40))':"
                     f"d={frames}:s={width}x{height}:fps={self.fps},format=yuv420p"
                 )
+
+        if self.cinematic_grade_enabled:
+            vf += ",eq=contrast=1.04:saturation=1.05:brightness=0.0,colorbalance=rs=0.01:bs=-0.01:rm=0.005:bm=-0.005"
 
         if cap_txt:
             y_cap = "h-190" if height > width else "h-92"
@@ -368,10 +404,18 @@ class MediaFactory:
         final_mp4 = self.stage_dir / f"{stem}.mp4"
         thumb_png = self.stage_dir / f"{stem}.png"
         self.studio.render_thumbnail(meta["title"], thumb_png, format_type="long", badge_text="DEEP DIVE")
+        thumbnail_qc = validate_thumbnail(thumb_png, format_type="long")
+        if not thumbnail_qc.get("ok"):
+            raise RuntimeError("Long thumbnail failed quality checks: " + "; ".join(thumbnail_qc.get("errors") or []))
 
         scenes = list(plan.get("scenes") or [])
+        self.asset_records = []
+        self.voice_records = []
         clips: List[str] = []
         total_sec = 0.0
+        timeline: List[Dict[str, Any]] = []
+        scene_durations: List[float] = []
+        scene_cues: List[List[Dict[str, Any]]] = []
 
         for idx, sc in enumerate(scenes, start=1):
             if not isinstance(sc, dict):
@@ -385,6 +429,16 @@ class MediaFactory:
             if not aud:
                 raise RuntimeError(f"Long scene {idx} has no usable narration audio")
             scene_dur = max(8.0, min(65.0, actual_d if aud else target_d))
+            self.voice_records.append({
+                "scene_id": str(sc.get("scene_number") or idx),
+                "script": narr,
+                "boundary_transcript": str(self._last_voice_meta.get("boundary_transcript") or ""),
+                "alignment_mode": str(self._last_voice_meta.get("alignment_mode") or "unverified"),
+                "cues": list(self._last_voice_meta.get("cues") or []),
+                "audio_duration_seconds": round(scene_dur, 3),
+            })
+            scene_cues.append(list(self._last_voice_meta.get("cues") or []))
+            scene_start = total_sec
 
             if scene_dur > 24.0:
                 half = scene_dur / 2.0
@@ -414,20 +468,70 @@ class MediaFactory:
                     raise RuntimeError(f"Long scene {idx} narration could not be muxed")
                 clips.append(str(voiced_scene))
                 total_sec += scene_dur
+                scene_durations.append(scene_dur)
             else:
                 media = self._fetch_scene_media(sc, idx)
                 clip_out = self.stage_dir / f"{stem}_c_{idx:03d}.mp4"
                 if self._render_clip_with_motion(media, sc, aud, scene_dur, clip_out, 1920, 1080):
                     clips.append(str(clip_out))
                     total_sec += scene_dur
+                    scene_durations.append(scene_dur)
                 else:
                     raise RuntimeError(f"Long scene {idx} failed to render")
+            timeline.append({
+                "scene_number": str(sc.get("scene_number") or idx),
+                "stage": str(sc.get("stage") or ""),
+                "start_seconds": round(scene_start, 3),
+                "end_seconds": round(total_sec, 3),
+                "duration_seconds": round(total_sec - scene_start, 3),
+                "narration": narr,
+                "claim_ids": list(sc.get("claim_ids") or []),
+            })
 
-        if not clips or not self._concat_clips(clips, final_mp4, copy_stream=False):
+        assembled = False
+        if clips and self.long_renderer is not None and callable(getattr(self.long_renderer, "_assemble_transition_clips", None)):
+            assembled = bool(self.long_renderer._assemble_transition_clips(clips, final_mp4))
+        if not assembled and clips:
+            assembled = self._concat_clips(clips, final_mp4, copy_stream=False)
+        if not clips or not assembled:
             raise RuntimeError("Long documentary could not be assembled")
+        transition_overlap = float(getattr(self.long_renderer, "_last_transition_overlap", 0.0) or 0.0)
+        scene_offsets: List[float] = []
+        actual_cursor = 0.0
+        for index, item in enumerate(timeline):
+            scene_offsets.append(actual_cursor)
+            item["start_seconds"] = round(actual_cursor, 3)
+            item["end_seconds"] = round(actual_cursor + float(item["duration_seconds"]), 3)
+            actual_cursor += float(item["duration_seconds"]) - (transition_overlap if index < len(timeline) - 1 else 0.0)
         qc = validate_video(str(final_mp4), profile="long", config=self.config)
         if not qc.get("ok"):
             raise RuntimeError("Long documentary failed quality checks: " + "; ".join(qc.get("errors") or []))
+
+        evidence_mode = isinstance(plan.get("research_packet"), dict)
+        subtitle_path = self.stage_dir / f"{stem}.srt"
+        research_path = self.stage_dir / f"{stem}_research_packet.json"
+        rights_path = self.stage_dir / f"{stem}_assets_manifest.json"
+        voice_manifest_path = self.stage_dir / f"{stem}_voice_manifest.json"
+        timeline_path = self.stage_dir / f"{stem}_timeline.json"
+        write_srt(plan, scene_durations, subtitle_path, scene_cues=scene_cues, scene_offsets=scene_offsets)
+        packet = plan.get("research_packet") if evidence_mode else {}
+        research_path.write_text(json.dumps(packet, ensure_ascii=False, indent=2), encoding="utf-8")
+        rights_path.write_text(json.dumps({"schema_version": 1, "assets": self.asset_records}, ensure_ascii=False, indent=2), encoding="utf-8")
+        voice_manifest_path.write_text(json.dumps({"schema_version": 1, "provider": "Edge TTS word boundaries when available; sentence-boundary timing otherwise", "scenes": self.voice_records}, ensure_ascii=False, indent=2), encoding="utf-8")
+        timeline_path.write_text(json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8")
+        content_qc: Dict[str, Any] = {"ok": True, "mode": "legacy_no_research_packet"}
+        if evidence_mode:
+            self.long_renderer._burn_subtitles(final_mp4, Path(subtitle_path))
+            qc = validate_video(str(final_mp4), profile="long", config=self.config)
+            if not qc.get("ok"):
+                raise RuntimeError("Captioned Long failed technical QC: " + "; ".join(qc.get("errors") or []))
+            content_qc = validate_content_package(
+                plan, packet, str(rights_path), str(subtitle_path),
+                expected_duration=_probe_seconds(str(final_mp4), total_sec), profile="long",
+                thumbnail_path=str(thumb_png), voice_manifest=str(voice_manifest_path),
+            )
+            if not content_qc.get("ok"):
+                raise RuntimeError("Long content package failed validation: " + "; ".join(content_qc.get("errors") or []))
 
         return {
             "format": "long",
@@ -436,6 +540,115 @@ class MediaFactory:
             "thumbnail_path": str(thumb_png),
             "duration_seconds": round(total_sec, 1),
             "metadata": meta,
+            "subtitle_path": str(subtitle_path),
+            "research_packet_path": str(research_path),
+            "rights_manifest_path": str(rights_path),
+            "voice_manifest_path": str(voice_manifest_path),
+            "timeline_path": str(timeline_path),
+            "timeline": timeline,
+            "content_qc": content_qc,
+        }
+
+    @staticmethod
+    def _portrait_composite_filter(fps: int, width: int = 1080, height: int = 1920) -> str:
+        return (
+            "[0:v]split=2[background][foreground];"
+            f"[background]scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height},boxblur=24:12,eq=brightness=-0.22:saturation=0.78[background_blurred];"
+            f"[foreground]scale={width}:{height}:force_original_aspect_ratio=decrease[foreground_fit];"
+            f"[background_blurred][foreground_fit]overlay=(W-w)/2:(H-h)/2,"
+            f"fps={fps},format=yuv420p[portrait]"
+        )
+
+    def build_short_from_long(self, long_built: Dict[str, Any], plan: Dict[str, Any], stem: str, slot_index: int) -> Dict[str, Any]:
+        """Create a vertical Short from one intact 20–58 second scene in a rendered Long."""
+        if not isinstance(plan.get("research_packet"), dict):
+            raise RuntimeError("Short creation requires the evidence-backed Long source plan")
+        long_video = str(long_built.get("video_path") or "")
+        timeline = long_built.get("timeline") if isinstance(long_built.get("timeline"), list) else []
+        rights_path = Path(str(long_built.get("rights_manifest_path") or ""))
+        if not long_video or not Path(long_video).is_file() or not timeline or not rights_path.is_file():
+            raise RuntimeError("Short source Long video, timeline, or rights manifest is missing")
+
+        preferred_stages = {"turning_point", "payoff", "evidence", "consequences", "mechanism"}
+        candidates = [item for item in timeline if isinstance(item, dict) and 20.0 <= float(item.get("duration_seconds") or 0) <= 58.0]
+        candidates.sort(key=lambda item: (str(item.get("stage") or "") not in preferred_stages, float(item.get("start_seconds") or 0)))
+        if not candidates:
+            raise RuntimeError("No complete, cited Long scene fits the 20–58 second Short duration; no new Short script will be invented")
+        chosen = candidates[(slot_index - 1) % len(candidates)]
+        scene_no = str(chosen.get("scene_number") or "")
+        original_scene = next((
+            item for item in (plan.get("scenes") or [])
+            if isinstance(item, dict) and str(item.get("scene_number") or "") == scene_no
+        ), None)
+        if original_scene is None:
+            raise RuntimeError("Selected Long timeline scene is not present in the evidence-backed plan")
+        short_scene = dict(original_scene)
+        short_plan = dict(plan)
+        short_plan["scenes"] = [short_scene]
+        used_claims = {str(item) for item in (short_scene.get("claim_ids") or [])}
+        short_plan["claims"] = [item for item in (plan.get("claims") or []) if isinstance(item, dict) and str(item.get("claim_id") or "") in used_claims]
+
+        meta = self.studio.build_package(short_plan, format_type="short", slot_index=slot_index)
+        final_mp4 = self.stage_dir / f"{stem}_short_{slot_index}.mp4"
+        thumb_png = self.stage_dir / f"{stem}_short_{slot_index}.png"
+        self.studio.render_thumbnail(meta["title"], thumb_png, format_type="short", badge_text="SHORT")
+        thumbnail_qc = validate_thumbnail(thumb_png, format_type="short")
+        if not thumbnail_qc.get("ok"):
+            raise RuntimeError("Short thumbnail failed quality checks: " + "; ".join(thumbnail_qc.get("errors") or []))
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("FFmpeg is required to extract the Long scene for a Short")
+        duration = float(chosen["duration_seconds"])
+        start = float(chosen["start_seconds"])
+        subprocess.run([
+            ffmpeg, "-y", "-ss", f"{start:.3f}", "-i", long_video, "-t", f"{duration:.3f}",
+            "-filter_complex", self._portrait_composite_filter(self.fps), "-map", "[portrait]", "-map", "0:a:0?",
+            "-c:v", self.vcodec, "-preset", self.preset, "-crf", str(self.crf), "-c:a", self.acodec,
+            "-movflags", "+faststart", str(final_mp4),
+        ], check=True, capture_output=True, timeout=max(90, int(duration) + 45))
+        if not final_mp4.exists() or final_mp4.stat().st_size <= 1024:
+            raise RuntimeError("Long-derived Short extraction produced no usable MP4")
+
+        short_subtitle = self.stage_dir / f"{stem}_short_{slot_index}.srt"
+        long_voice_path = Path(str(long_built.get("voice_manifest_path") or ""))
+        long_voice = json.loads(long_voice_path.read_text(encoding="utf-8")) if long_voice_path.is_file() else {}
+        selected_voice = next((
+            item for item in (long_voice.get("scenes") or [])
+            if isinstance(item, dict) and str(item.get("scene_id") or "") == scene_no
+        ), None)
+        if not selected_voice:
+            raise RuntimeError("Short source scene has no voice/script transcript record")
+        short_voice_path = self.stage_dir / f"{stem}_short_{slot_index}_voice_manifest.json"
+        short_voice_path.write_text(json.dumps({"schema_version": 1, "provider": long_voice.get("provider"), "scenes": [selected_voice]}, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_srt(short_plan, [duration], short_subtitle, scene_cues=[list(selected_voice.get("cues") or [])])
+        # The Long scene already has burned-in captions. Keep the Short SRT as a
+        # timed sidecar, but do not burn a second, overlapping caption layer.
+
+        source_manifest = json.loads(rights_path.read_text(encoding="utf-8"))
+        short_assets = [asset for asset in (source_manifest.get("assets") or []) if str(asset.get("scene_id") or "") == scene_no]
+        short_rights = self.stage_dir / f"{stem}_short_{slot_index}_assets_manifest.json"
+        short_rights.write_text(json.dumps({"schema_version": 1, "assets": short_assets}, ensure_ascii=False, indent=2), encoding="utf-8")
+        short_research = self.stage_dir / f"{stem}_short_{slot_index}_research_packet.json"
+        short_research.write_text(json.dumps(plan["research_packet"], ensure_ascii=False, indent=2), encoding="utf-8")
+        qc = validate_video(str(final_mp4), profile="short", config=self.config)
+        if not qc.get("ok"):
+            raise RuntimeError("Long-derived Short failed technical QC: " + "; ".join(qc.get("errors") or []))
+        content_qc = validate_content_package(
+            short_plan, plan["research_packet"], str(short_rights), str(short_subtitle),
+            expected_duration=_probe_seconds(str(final_mp4), duration), profile="short",
+            thumbnail_path=str(thumb_png), voice_manifest=str(short_voice_path),
+        )
+        if not content_qc.get("ok"):
+            raise RuntimeError("Long-derived Short package failed validation: " + "; ".join(content_qc.get("errors") or []))
+        return {
+            "format": "short", "slot": slot_index, "video_path": str(final_mp4),
+            "thumbnail_path": str(thumb_png), "duration_seconds": round(duration, 1),
+            "metadata": meta, "plan": short_plan, "subtitle_path": str(short_subtitle),
+            "research_packet_path": str(short_research), "rights_manifest_path": str(short_rights),
+            "voice_manifest_path": str(short_voice_path),
+            "source_long_video": long_video, "source_scene_id": scene_no, "content_qc": content_qc,
+            "excerpt_start_seconds": start, "excerpt_end_seconds": round(start + duration, 3),
         }
 
     def build_short_video(self, plan: Dict[str, Any], stem: str, slot_index: int) -> Dict[str, Any]:

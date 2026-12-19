@@ -15,6 +15,7 @@ from src.footage import FootageFetcher
 from src.key_system import KeySystem
 from src.llm_client import LLMClient
 from src.quality_gate import validate_video
+from src.research import ResearchClient
 from src.renderer import DocumentaryRenderer
 from src.reserve_manager import ReserveManager
 
@@ -208,6 +209,10 @@ def _run_autonomous_daily_suite(
         v_path = str(item.get("video_path") or "")
         t_path = str(item.get("thumbnail_path") or "")
         if v_path and Path(v_path).exists():
+            content_qc = item.get("content_qc") if isinstance(item.get("content_qc"), dict) else {"ok": False}
+            if not content_qc.get("ok"):
+                logger.error("Drive storage blocked by content-package gate for %s", Path(v_path).name)
+                continue
             qc = validate_video(v_path, profile=str(item.get("format") or "long"), config=config)
             if not qc.get("ok"):
                 logger.error("Drive storage blocked by quality gate for %s: %s", Path(v_path).name, qc.get("errors"))
@@ -226,6 +231,26 @@ def _run_autonomous_daily_suite(
                 )
             except Exception as exc:
                 logger.warning("Drive upload skipped for %s: %s", Path(v_path).name, exc)
+            for artifact_field, mime_type in (
+                ("research_packet_path", "application/json"),
+                ("rights_manifest_path", "application/json"),
+                ("subtitle_path", "text/plain"),
+                ("voice_manifest_path", "application/json"),
+                ("timeline_path", "application/json"),
+            ):
+                artifact_path = str(item.get(artifact_field) or "")
+                if artifact_path and Path(artifact_path).is_file():
+                    try:
+                        drive.upload_file(
+                            local_path=artifact_path,
+                            folder_key="outputs",
+                            remote_name=Path(artifact_path).name,
+                            mime_type=mime_type,
+                            app_properties={"format": str(item.get("format") or "long"), "artifact_type": artifact_field},
+                            overwrite=False,
+                        )
+                    except Exception as exc:
+                        logger.warning("Drive artifact upload skipped for %s: %s", artifact_path, exc)
         if t_path and Path(t_path).exists():
             try:
                 drive.upload_file(
@@ -268,13 +293,18 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
     logger.info("Starting production run for topic: '%s'", chosen_topic)
     logger.info("API Key summary: %s", key_system.summary())
 
-    def _build_single_episode(ep_topic: str, ep_stem: str) -> Optional[Dict[str, str]]:
-        plan = llm.generate_documentary_plan(ep_topic)
+    def _build_single_episode(ep_topic: str, ep_stem: str) -> Optional[Dict[str, Any]]:
+        research_packet = ResearchClient(config).build_packet(ep_topic)
+        plan = llm.generate_documentary_plan(ep_topic, research_packet=research_packet)
         built = renderer.render_documentary(plan, output_stem=ep_stem)
         video_path = str((built or {}).get("video_path") or "")
         qc = validate_video(video_path, profile="long", config=config)
         if not qc.get("ok"):
             raise RuntimeError("Primary render failed quality checks: " + "; ".join(qc.get("errors") or []))
+        content_qc = built.get("content_qc") if isinstance(built, dict) else None
+        if not isinstance(content_qc, dict) or not content_qc.get("ok"):
+            raise RuntimeError("Primary render has no passing evidence/rights/subtitle package QC")
+        built["plan"] = plan
         return built
 
     live_built: Optional[Dict[str, str]] = None
@@ -316,11 +346,33 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
                 overwrite=False,
             )
 
+        for artifact_field, mime_type in (
+            ("research_packet_path", "application/json"),
+            ("rights_manifest_path", "application/json"),
+            ("subtitle_path", "text/plain"),
+            ("voice_manifest_path", "application/json"),
+            ("timeline_path", "application/json"),
+        ):
+            artifact_path = str(live_built.get(artifact_field) or "")
+            if artifact_path and Path(artifact_path).is_file():
+                drive.upload_file(
+                    local_path=artifact_path,
+                    folder_key="outputs",
+                    remote_name=Path(artifact_path).name,
+                    mime_type=mime_type,
+                    app_properties={"deployed_at": now_iso, "from_reserve": "false", "artifact_type": artifact_field},
+                    overwrite=False,
+                )
+
         _record_history(
             drive,
             topic=chosen_topic,
             status="completed",
-            details={"output_video": out_vid_name, "output_thumbnail": out_thumb_name},
+            details={
+                "output_video": out_vid_name,
+                "output_thumbnail": out_thumb_name,
+                "content_qc": live_built.get("content_qc"),
+            },
         )
         result_summary["output_video"] = out_vid_name
         result_summary["output_thumbnail"] = out_thumb_name

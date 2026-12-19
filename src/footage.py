@@ -54,6 +54,32 @@ class FootageFetcher:
         self.used_paths: Set[str] = set()
         self._query_cache: Dict[Tuple[str, str, str], List[Tuple[str, str]]] = {}
         self._failed_urls: Set[str] = set()
+        self._asset_metadata: Dict[str, Dict[str, Any]] = {}
+
+    def _remember_asset(
+        self,
+        provider: str,
+        url: str,
+        asset_id: Any,
+        source_url: Any,
+        license_name: str,
+        license_url: str,
+        license_family: str,
+        creator: str = "",
+        attribution: str = "",
+    ) -> None:
+        if not url:
+            return
+        self._asset_metadata[url] = {
+            "provider": provider,
+            "asset_id": str(asset_id or url),
+            "source_url": str(source_url or ""),
+            "license_name": str(license_name or ""),
+            "license_url": str(license_url or ""),
+            "license_family": str(license_family or "unknown").lower(),
+            "creator": str(creator or ""),
+            "attribution": str(attribution or ""),
+        }
 
     @staticmethod
     def sanitize_query(query: str) -> str:
@@ -71,6 +97,7 @@ class FootageFetcher:
         self,
         query: str,
         fallback_queries: Optional[List[str]] = None,
+        include_broad: bool = True,
     ) -> List[str]:
         candidates: List[str] = []
         seen: Set[str] = set()
@@ -91,8 +118,9 @@ class FootageFetcher:
         for fb in fallback_queries or []:
             _add(str(fb))
 
-        for bf in BROAD_FALLBACK_QUERIES[:3]:
-            _add(bf)
+        if include_broad:
+            for bf in BROAD_FALLBACK_QUERIES[:3]:
+                _add(bf)
 
         return candidates
 
@@ -171,6 +199,12 @@ class FootageFetcher:
                             best_score = score
                             best_url = link
                     if best_url:
+                        self._remember_asset(
+                            "pexels", best_url, vid.get("id"), vid.get("url"), "Pexels License",
+                            "https://www.pexels.com/license/", "pexels",
+                            creator=str(((vid.get("user") or {}).get("name") or "")),
+                            attribution=str(((vid.get("user") or {}).get("url") or "")),
+                        )
                         results.append((best_url, ".mp4"))
                 return results
             else:
@@ -190,6 +224,12 @@ class FootageFetcher:
                     src = ph.get("src") or {}
                     url = str(src.get("large2x") or src.get("large") or src.get("original") or "")
                     if url:
+                        self._remember_asset(
+                            "pexels", url, ph.get("id"), ph.get("url"), "Pexels License",
+                            "https://www.pexels.com/license/", "pexels",
+                            creator=str(ph.get("photographer") or ""),
+                            attribution=str(ph.get("photographer_url") or ""),
+                        )
                         results.append((url, ".jpg"))
                 return results
         except Exception:
@@ -216,6 +256,11 @@ class FootageFetcher:
                         w = int(info.get("width") or 0)
                         h = int(info.get("height") or 0)
                         if url and (not self.prefer_landscape or not w or not h or w >= h):
+                            self._remember_asset(
+                                "pixabay", url, hit.get("id"), hit.get("pageURL"), "Pixabay Content License",
+                                "https://pixabay.com/service/license-summary/", "pixabay",
+                                creator=str(hit.get("user") or ""),
+                            )
                             out.append((url, ".mp4"))
                             break
                 return out
@@ -234,6 +279,11 @@ class FootageFetcher:
                         continue
                     url = str(hit.get("largeImageURL") or hit.get("webformatURL") or "")
                     if url:
+                        self._remember_asset(
+                            "pixabay", url, hit.get("id"), hit.get("pageURL"), "Pixabay Content License",
+                            "https://pixabay.com/service/license-summary/", "pixabay",
+                            creator=str(hit.get("user") or ""),
+                        )
                         out.append((url, ".jpg"))
                 return out
         except Exception:
@@ -253,9 +303,18 @@ class FootageFetcher:
             out: List[Tuple[str, str]] = []
             for item in items:
                 links = item.get("links") or []
+                data_items = item.get("data") or []
+                metadata = data_items[0] if data_items and isinstance(data_items[0], dict) else {}
                 for lk in links:
                     href = str(lk.get("href") or "")
                     if href and href.lower().endswith((".jpg", ".jpeg", ".png")):
+                        # NASA's API result alone does not prove a reusable license.
+                        self._remember_asset(
+                            "nasa", href, metadata.get("nasa_id"), metadata.get("nasa_id"),
+                            str(metadata.get("license") or ""), str(metadata.get("license_url") or ""),
+                            "public_domain" if "public domain" in str(metadata.get("license") or "").lower() else "unknown",
+                            creator=str(metadata.get("photographer") or metadata.get("center") or ""),
+                        )
                         out.append((href, ".jpg"))
                         break
             return out
@@ -276,7 +335,7 @@ class FootageFetcher:
                     "gsrsearch": query,
                     "gsrlimit": self.per_source_limit,
                     "prop": "imageinfo",
-                    "iiprop": "url|size",
+                    "iiprop": "url|size|extmetadata",
                 },
                 headers={"User-Agent": "yt-auto20-documentary-bot/1.0"},
                 timeout=self.timeout_seconds,
@@ -295,6 +354,30 @@ class FootageFetcher:
                     if self.prefer_landscape and w and h and w < h:
                         continue
                     if url.lower().endswith((".jpg", ".jpeg", ".png")):
+                        extmeta = info.get("extmetadata") or {}
+                        def meta_text(key: str) -> str:
+                            value = extmeta.get(key) or {}
+                            raw = str(value.get("value") or "") if isinstance(value, dict) else str(value or "")
+                            return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", raw)).strip()
+
+                        license_name = meta_text("LicenseShortName")
+                        license_url = meta_text("LicenseUrl")
+                        license_blob = f"{license_name} {license_url}".lower()
+                        family = "unknown"
+                        if "creativecommons.org/publicdomain/zero" in license_blob or "cc0" in license_name.lower():
+                            family = "cc0"
+                        elif "creativecommons.org/licenses/by-sa/" in license_blob or "cc by-sa" in license_name.lower():
+                            family = "cc_by_sa"
+                        elif "creativecommons.org/licenses/by/" in license_blob or "cc by " in license_name.lower():
+                            family = "cc_by"
+                        elif "public domain" in license_name.lower() or "creativecommons.org/publicdomain/mark" in license_blob:
+                            family = "public_domain"
+                        page_url = "https://commons.wikimedia.org/wiki/" + quote(str(page.get("title") or "").replace(" ", "_"))
+                        creator = meta_text("Artist") or meta_text("Credit")
+                        self._remember_asset(
+                            "wikimedia", url, page.get("pageid"), page_url, license_name,
+                            license_url, family, creator=creator, attribution=meta_text("AttributionRequired"),
+                        )
                         out.append((url, ".jpg"))
                         break
             return out
@@ -343,4 +426,43 @@ class FootageFetcher:
                         if self.search_all_sources_first_match:
                             logger.info("First match placed from '%s': %s", src, local_file)
                         return local_file
+        return None
+
+    def fetch_media_with_provenance(
+        self,
+        query: str,
+        media_type: str = "image",
+        fallback_queries: Optional[List[str]] = None,
+    ) -> Optional[Tuple[str, Dict[str, Any]]]:
+        """Fetch only media with an allowlisted, recorded license and return its provenance."""
+        candidates = self._build_query_candidates(query, fallback_queries=fallback_queries, include_broad=False)
+        allowed = {"pexels", "pixabay", "cc0", "public_domain", "cc_by", "cc_by_sa"}
+        for q in candidates:
+            for source in self.sources:
+                cache_key = (source, media_type, self.sanitize_query(q).lower())
+                hits = self._search_source(source, q, media_type)
+                for url, ext in hits:
+                    if url in self.used_urls or url in self._failed_urls:
+                        continue
+                    metadata = dict(self._asset_metadata.get(url) or {})
+                    family = str(metadata.get("license_family") or "unknown").lower()
+                    if (
+                        family not in allowed
+                        or not str(metadata.get("source_url") or "").startswith("https://")
+                        or not str(metadata.get("license_url") or "").startswith("https://")
+                    ):
+                        logger.warning("Skipping asset with unknown or unsupported rights metadata from %s", source)
+                        continue
+                    local_path = self._download_media(url, ext=ext, label=source)
+                    if not local_path:
+                        continue
+                    digest = hashlib.sha256(Path(local_path).read_bytes()).hexdigest()
+                    metadata.update({
+                        "local_path": local_path,
+                        "sha256": digest,
+                        "scene_id": "",
+                        "rights_status": "license_recorded",
+                        "search_query": q,
+                    })
+                    return local_path, metadata
         return None

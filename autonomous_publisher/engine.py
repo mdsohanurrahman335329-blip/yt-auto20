@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -11,6 +12,7 @@ from autonomous_publisher.media_factory import MediaFactory
 from autonomous_publisher.metadata_studio import MetadataAndThumbnailStudio
 from autonomous_publisher.retention_brain import RetentionBrain
 from autonomous_publisher.social_publisher import SocialPublisher
+from src.research import ResearchClient
 
 try:
     from src.llm_client import LLMClient
@@ -54,39 +56,18 @@ class AutonomousSuite:
 
     def _plan_for_topic(self, topic_bundle: Dict[str, Any]) -> Dict[str, Any]:
         topic = str(topic_bundle.get("topic") or "Documentary Breakdown")
-        plan: Dict[str, Any] = {}
-        if self.llm is not None and hasattr(self.llm, "generate_documentary_plan"):
-            try:
-                plan = self.llm.generate_documentary_plan(topic) or {}
-            except Exception as exc:
-                logger.warning("LLM plan fallback in AutonomousSuite for '%s': %s", topic, exc)
-
+        if self.llm is None or not hasattr(self.llm, "generate_documentary_plan"):
+            raise RuntimeError("Evidence-backed LLM planner is unavailable; synthetic fallback plan is disabled")
+        packet = ResearchClient(self.config).build_packet(topic)
+        packet_key = hashlib.sha256(topic.casefold().encode("utf-8")).hexdigest()[:16]
+        packet_path = self.work_dir / "research" / (packet_key + "_packet.json")
+        ResearchClient.save_packet(packet, packet_path)
+        plan = self.llm.generate_documentary_plan(topic, research_packet=packet)
         if not isinstance(plan, dict) or not plan.get("scenes"):
-            plan = {
-                "title": topic_bundle.get("title") or topic,
-                "topic": topic,
-                "hook": topic_bundle.get("hook") or f"Look closely at {topic}.",
-                "scenes": [
-                    {
-                        "scene_number": i,
-                        "stage": "evidence",
-                        "visual_type": topic_bundle.get("visual_style") or "board_sketch",
-                        "duration_seconds": 45,
-                        "narration": (
-                            f"{topic_bundle.get('hook') or ''} In part {i} of {topic}, "
-                            f"observable facts show why small changes create big real-world shifts."
-                        ),
-                        "on_screen_text": f"{topic[:30]} #{i}",
-                        "footage_query": topic_bundle.get("footage_query") or "science engineering documentary",
-                        "fallback_queries": ["nature documentary landscape", "industrial technology"],
-                    }
-                    for i in range(1, 15)
-                ],
-            }
-        else:
-            plan.setdefault("topic", topic)
-            plan.setdefault("title", topic_bundle.get("title") or topic)
-            plan.setdefault("hook", topic_bundle.get("hook") or f"Inside {topic}.")
+            raise RuntimeError("Evidence-backed LLM planner returned no usable scenes")
+        plan["topic"] = topic
+        plan.setdefault("title", topic_bundle.get("title") or topic)
+        plan["research_packet_path"] = str(packet_path)
         return plan
 
     def _enrich_asset_for_publish(
@@ -117,44 +98,52 @@ class AutonomousSuite:
         long_results: List[Dict[str, Any]] = []
         short_results: List[Dict[str, Any]] = []
         diagnostics: List[Dict[str, Any]] = []
+        production_errors: List[Dict[str, Any]] = []
 
         safe_long_count = max(0, int(long_count))
         safe_short_count = max(0, int(short_count))
 
         for idx in range(1, safe_long_count + 1):
             pick = self.brain.pick_highest_retention_topic(seed_index=idx * 3)
-            plan = self._plan_for_topic(pick)
-            diag = self.brain.diagnose_and_adapt(plan, metrics=metrics)
-            diagnostics.append(diag)
-
-            stem = f"long_{stamp}_{idx}"
-            built = self.factory.build_long_video(plan, stem=stem, slot_index=idx)
-            publish_item = self._enrich_asset_for_publish(built, pick, plan)
-            pub = self.publisher.publish_asset(publish_item)
-            if (pub.get("quality_check") or {}).get("ok"):
-                self.brain.mark_topic_used(pick["topic"])
-            long_results.append({**publish_item, "publish": pub, "topic_bundle": pick})
+            try:
+                plan = self._plan_for_topic(pick)
+                diag = self.brain.diagnose_and_adapt(plan, metrics=metrics)
+                diagnostics.append(diag)
+                stem = f"long_{stamp}_{idx}"
+                built = self.factory.build_long_video(plan, stem=stem, slot_index=idx)
+                publish_item = self._enrich_asset_for_publish(built, pick, plan)
+                pub = self.publisher.publish_asset(publish_item)
+                if (pub.get("quality_check") or {}).get("ok"):
+                    self.brain.mark_topic_used(pick["topic"])
+                long_results.append({**publish_item, "publish": pub, "topic_bundle": pick})
+            except Exception as exc:
+                logger.error("Long slot %d blocked before publication: %s", idx, exc)
+                production_errors.append({"format": "long", "slot": idx, "topic": pick.get("topic"), "status": "blocked_quality", "error": str(exc)})
 
         anchor_entry = long_results[0] if long_results else None
         for s_idx in range(1, safe_short_count + 1):
-            if anchor_entry and s_idx == 1 and isinstance(anchor_entry.get("plan"), dict):
+            if anchor_entry and isinstance(anchor_entry.get("plan"), dict):
                 pick = anchor_entry["topic_bundle"]
                 plan = anchor_entry["plan"]
+                try:
+                    s_stem = f"short_{stamp}_{s_idx}"
+                    s_built = self.factory.build_short_from_long(anchor_entry, plan, stem=s_stem, slot_index=s_idx)
+                    s_publish_item = self._enrich_asset_for_publish(s_built, pick, plan)
+                    s_publish_item["format"] = "short"
+                    s_pub = self.publisher.publish_asset(s_publish_item)
+                    if (s_pub.get("quality_check") or {}).get("ok"):
+                        self.brain.mark_topic_used(pick["topic"])
+                    short_results.append({**s_publish_item, "publish": s_pub, "topic_bundle": pick})
+                except Exception as exc:
+                    logger.error("Short slot %d blocked: %s", s_idx, exc)
+                    production_errors.append({"format": "short", "slot": s_idx, "topic": pick.get("topic"), "status": "blocked_quality", "error": str(exc)})
             else:
-                pick = self.brain.pick_highest_retention_topic(seed_index=50 + s_idx * 5)
-                plan = self._plan_for_topic(pick)
-            s_stem = f"short_{stamp}_{s_idx}"
-            s_built = self.factory.build_short_video(plan, stem=s_stem, slot_index=s_idx)
-            s_publish_item = self._enrich_asset_for_publish(s_built, pick, plan)
-            s_pub = self.publisher.publish_asset(s_publish_item)
-            if (s_pub.get("quality_check") or {}).get("ok"):
-                self.brain.mark_topic_used(pick["topic"])
-            short_results.append({**s_publish_item, "publish": s_pub, "topic_bundle": pick})
+                production_errors.append({"format": "short", "slot": s_idx, "status": "blocked_quality", "error": "No successful Long source exists; standalone Short generation is disabled"})
 
         all_results = long_results + short_results
         youtube_published = sum(1 for item in all_results if ((item.get("publish") or {}).get("youtube") or {}).get("status") == "published")
         facebook_published = sum(1 for item in all_results if ((item.get("publish") or {}).get("facebook") or {}).get("status") == "published")
-        quality_blocked = sum(
+        quality_blocked = len(production_errors) + sum(
             1 for item in all_results
             if any(((item.get("publish") or {}).get(platform) or {}).get("status") == "blocked_quality" for platform in ("youtube", "facebook"))
         )
@@ -166,6 +155,7 @@ class AutonomousSuite:
             "youtube_published": youtube_published,
             "facebook_published": facebook_published,
             "quality_blocked_items": quality_blocked,
+            "production_errors": production_errors,
             "long_videos": long_results,
             "short_videos": short_results,
             "retention_diagnostics": diagnostics,

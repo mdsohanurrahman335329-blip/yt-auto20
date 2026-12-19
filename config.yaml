@@ -42,6 +42,13 @@ documentary:
   words_per_second: 2.35
   target_scene_count: 18
 
+research:
+  timeout_seconds: 20
+  max_sources: 8
+  minimum_sources: 3
+  minimum_abstract_sources: 2
+  max_abstract_chars: 1000
+
 voice:
   enabled: true
   language: "en"
@@ -106,6 +113,18 @@ render:
   timeout_seconds: 90
   retries_per_step: 2
   retry_backoff_seconds: 3
+  cinematic_grade_enabled: true
+  transition_seconds: 0.25
+
+quality_control:
+  visual_scan:
+    enabled: true
+    sample_fps: 2
+    scale_width: 320
+    black_min_seconds: 1.5
+    black_pixel_threshold: 0.10
+    freeze_min_seconds: 8.0
+    freeze_noise_db: "-50dB"
 
 footage:
   min_width: 1280

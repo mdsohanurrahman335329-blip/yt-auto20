@@ -165,6 +165,8 @@ class VoiceSegmentResult:
     cached: bool = False
     cues: List[Dict[str, Any]] = field(default_factory=list)
     sound_profile: str = "calm_docu"
+    boundary_transcript: str = ""
+    alignment_mode: str = "unverified"
 
 
 class VoiceEngine:
@@ -229,6 +231,8 @@ class VoiceEngine:
             "silent_fallback": 0,
             "cache_hits": 0,
         }
+        self._edge_word_boundaries: List[Dict[str, Any]] = []
+        self._edge_boundary_transcript: str = ""
 
     def _load_cache_index(self) -> Dict[str, Any]:
         if self.index_path.exists():
@@ -325,11 +329,90 @@ class VoiceEngine:
                     "start_seconds": start,
                     "end_seconds": end,
                     "duration_seconds": round(max(0.2, end - start), 2),
+                    "timing_method": "estimated_word_rate",
                 }
             )
             cursor = end
 
         return cues
+
+    @staticmethod
+    def _captions_from_word_boundaries(
+        script: str,
+        boundaries: List[Dict[str, Any]],
+        max_words: int = 8,
+    ) -> Tuple[List[Dict[str, Any]], str, bool]:
+        """Group Edge TTS word events into readable, word-aligned subtitle cues."""
+        expected = re.findall(r"[a-z0-9']+", str(script or "").lower())
+        observed_words: List[str] = []
+        normalized: List[Dict[str, Any]] = []
+        for item in boundaries:
+            word = " ".join(str(item.get("text") or "").split())
+            tokens = re.findall(r"[a-z0-9']+", word.lower())
+            if not tokens:
+                continue
+            try:
+                start = max(0.0, float(item.get("start_seconds")))
+                end = max(start, float(item.get("end_seconds")))
+            except (TypeError, ValueError):
+                continue
+            normalized.append({
+                "text": word,
+                "tokens": tokens,
+                "start": start,
+                "end": end,
+                "event_type": str(item.get("event_type") or "WordBoundary"),
+            })
+            observed_words.extend(tokens)
+        transcript = " ".join(str(item["text"]) for item in normalized)
+        exact_match = bool(expected) and expected == observed_words
+        if not exact_match:
+            return [], transcript, False
+
+        cues: List[Dict[str, Any]] = []
+        if normalized and all(item["event_type"] == "SentenceBoundary" for item in normalized):
+            for sentence in normalized:
+                words = sentence["text"].split()
+                duration = max(0.0, sentence["end"] - sentence["start"])
+                max_words = max(1, min(8, int(max(0.8, duration * 3.5))))
+                chunks = [words[pos:pos + max_words] for pos in range(0, len(words), max_words)]
+                total = max(1, sum(len(chunk) for chunk in chunks))
+                cursor = sentence["start"]
+                used_words = 0
+                for chunk_index, chunk in enumerate(chunks):
+                    used_words += len(chunk)
+                    end = sentence["end"] if chunk_index == len(chunks) - 1 else sentence["start"] + duration * used_words / total
+                    cues.append({
+                        "start_seconds": cursor,
+                        "end_seconds": end,
+                        "text": " ".join(chunk),
+                        "timing_method": "edge_tts_sentence_boundary",
+                    })
+                    cursor = end
+            return cues, transcript, True
+
+        group: List[Dict[str, Any]] = []
+        for item in normalized:
+            group.append(item)
+            last_token = item["tokens"][-1]
+            sentence_end = bool(re.search(r"[.!?][\"']?$", item["text"]))
+            group_words = sum(len(entry["tokens"]) for entry in group)
+            if sentence_end or group_words >= max_words:
+                cues.append({
+                    "start_seconds": group[0]["start"],
+                    "end_seconds": group[-1]["end"],
+                    "text": " ".join(entry["text"] for entry in group),
+                    "timing_method": "edge_tts_word_boundary",
+                })
+                group = []
+        if group:
+            cues.append({
+                "start_seconds": group[0]["start"],
+                "end_seconds": group[-1]["end"],
+                "text": " ".join(entry["text"] for entry in group),
+                "timing_method": "edge_tts_word_boundary",
+            })
+        return cues, transcript, True
 
     def measure_audio_duration(self, audio_path: Optional[Path]) -> Optional[float]:
         if not audio_path or not audio_path.exists() or audio_path.stat().st_size == 0:
@@ -430,9 +513,10 @@ class VoiceEngine:
 
         filter_complex = (
             f"{bed_filter};"
-            f"[0:a]volume=1.05[voice];"
-            f"[bed][voice]sidechaincompress=threshold=0.03:ratio=4:attack=30:release=250:level_sc=0.85[ducked_bed];"
-            f"[voice][ducked_bed]amix=inputs=2:duration=first:weights=1.0 0.85[outa]"
+            f"[0:a]volume=1.05,asplit=2[voice_sc][voice_mix];"
+            f"[bed][voice_sc]sidechaincompress=threshold=0.03:ratio=4:attack=30:release=250:level_sc=0.85[ducked_bed];"
+            f"[voice_mix][ducked_bed]amix=inputs=2:duration=first:weights=1.0 0.35,"
+            f"loudnorm=I=-16:TP=-1.5:LRA=11:print_format=summary,alimiter=limit=0.84[outa]"
         )
 
         cmd = [
@@ -468,7 +552,7 @@ class VoiceEngine:
             pass
         return False
 
-    async def _run_edge_tts_once(self, text: str, voice: str, out_mp3: Path) -> bool:
+    async def _run_edge_tts_once(self, text: str, voice: str, out_mp3: Path) -> Tuple[bool, List[Dict[str, Any]]]:
         try:
             import edge_tts  # type: ignore
 
@@ -479,10 +563,30 @@ class VoiceEngine:
                 pitch=self.pitch,
                 volume=self.volume,
             )
-            await asyncio.wait_for(communicate.save(str(out_mp3)), timeout=25.0)
-            return out_mp3.exists() and out_mp3.stat().st_size > 256
+            boundaries: List[Dict[str, Any]] = []
+
+            async def _consume() -> None:
+                with out_mp3.open("wb") as audio_file:
+                    async for chunk in communicate.stream():
+                        if chunk.get("type") == "audio":
+                            audio_file.write(chunk.get("data") or b"")
+                        elif chunk.get("type") in {"WordBoundary", "SentenceBoundary"}:
+                            try:
+                                offset = float(chunk.get("offset") or 0) / 10_000_000.0
+                                length = float(chunk.get("duration") or 0) / 10_000_000.0
+                                boundaries.append({
+                                    "text": str(chunk.get("text") or ""),
+                                    "start_seconds": offset,
+                                    "end_seconds": offset + max(0.0, length),
+                                    "event_type": str(chunk.get("type")),
+                                })
+                            except (TypeError, ValueError):
+                                continue
+
+            await asyncio.wait_for(_consume(), timeout=90.0)
+            return out_mp3.exists() and out_mp3.stat().st_size > 256, boundaries
         except Exception:
-            return False
+            return False, []
 
     def _try_edge_tts(self, text: str, dst_wav: Path) -> Optional[str]:
         if not self.voice_candidates:
@@ -494,10 +598,15 @@ class VoiceEngine:
             idx = (self._voice_cursor + offset) % total_v
             voice = self.voice_candidates[idx]
             ok = False
+            boundaries: List[Dict[str, Any]] = []
             try:
                 loop = asyncio.new_event_loop()
                 try:
-                    ok = loop.run_until_complete(self._run_edge_tts_once(text, voice, tmp_mp3))
+                    tts_result = loop.run_until_complete(self._run_edge_tts_once(text, voice, tmp_mp3))
+                    if isinstance(tts_result, tuple):
+                        ok, boundaries = bool(tts_result[0]), list(tts_result[1] or [])
+                    else:
+                        ok = bool(tts_result)
                 finally:
                     loop.close()
             except Exception:
@@ -506,6 +615,7 @@ class VoiceEngine:
             if ok and self._normalize_to_wav(tmp_mp3, dst_wav):
                 self._voice_cursor = (idx + 1) % total_v
                 self.stats["edge_tts_ok"] += 1
+                self._edge_word_boundaries = boundaries
                 if tmp_mp3.exists():
                     try:
                         tmp_mp3.unlink()
@@ -584,6 +694,8 @@ class VoiceEngine:
         Generate high-quality English narration + A-to-Z dynamic soundscape audio
         and return exact duration + sentence cues. Never raises an exception.
         """
+        self._edge_word_boundaries = []
+        self._edge_boundary_transcript = ""
         cleaned = self.clean_narration_text(text)
         fallback_dur = self.estimate_duration(cleaned)
         if min_duration is not None and min_duration > 0:
@@ -614,7 +726,7 @@ class VoiceEngine:
             safe_stem = stem_name or "narration"
 
         cache_key = hashlib.sha256(
-            f"{cleaned}|{self.rate}|{self.pitch}|{self.sample_rate}|{self.enable_soundscape}|{profile_name}|{','.join(self.voice_candidates[:2])}".encode(
+            f"{cleaned}|{self.rate}|{self.pitch}|{self.sample_rate}|{self.enable_soundscape}|{profile_name}|{','.join(self.voice_candidates[:2])}|edge-boundary-v2".encode(
                 "utf-8"
             )
         ).hexdigest()[:16]
@@ -639,8 +751,10 @@ class VoiceEngine:
                     engine_used=str(cached_meta.get("engine_used") or "cached"),
                     voice_used=str(cached_meta.get("voice_used") or "cached"),
                     cached=True,
-                    cues=self.build_sentence_cues(cleaned, dur),
+                    cues=(cached_meta.get("cues") if isinstance(cached_meta.get("cues"), list) else self.build_sentence_cues(cleaned, dur)),
                     sound_profile=str(cached_meta.get("sound_profile") or profile_name),
+                    boundary_transcript=str(cached_meta.get("boundary_transcript") or ""),
+                    alignment_mode=str(cached_meta.get("alignment_mode") or "unverified"),
                 )
 
         dry_wav = self.audio_dir / f"{safe_stem}_{cache_key}_dry.wav"
@@ -668,12 +782,25 @@ class VoiceEngine:
 
             measured = self.measure_audio_duration(out_wav) or fallback_dur
             final_dur = round(max(measured, float(min_duration or 0.0)), 2)
+            exact_cues, boundary_transcript, exact_match = self._captions_from_word_boundaries(
+                cleaned, self._edge_word_boundaries
+            )
+            final_cues = exact_cues if exact_match else self.build_sentence_cues(cleaned, final_dur)
+            event_types = {str(item.get("event_type") or "WordBoundary") for item in self._edge_word_boundaries}
+            alignment_mode = (
+                "edge_tts_word_boundary" if exact_match and "WordBoundary" in event_types
+                else "edge_tts_sentence_boundary" if exact_match and "SentenceBoundary" in event_types
+                else "unverified"
+            )
             self.cache_index[cache_key] = {
                 "audio_path": str(out_wav),
                 "duration_seconds": final_dur,
                 "engine_used": engine_used,
                 "voice_used": voice_used,
                 "sound_profile": profile_name,
+                "cues": final_cues,
+                "boundary_transcript": boundary_transcript,
+                "alignment_mode": alignment_mode,
             }
             self._save_cache_index()
 
@@ -690,8 +817,10 @@ class VoiceEngine:
                 engine_used=engine_used,
                 voice_used=voice_used,
                 cached=False,
-                cues=self.build_sentence_cues(cleaned, final_dur),
+                cues=final_cues,
                 sound_profile=profile_name,
+                boundary_transcript=boundary_transcript,
+                alignment_mode=alignment_mode,
             )
 
         self.stats["silent_fallback"] += 1

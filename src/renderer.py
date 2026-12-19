@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import json
 import math
 import os
 import re
@@ -27,6 +28,7 @@ except Exception:
     ImageFont = None  # type: ignore
 
 from src.footage import FootageFetcher
+from src.content_quality import validate_content_package, validate_thumbnail, write_srt
 from src.quality_gate import validate_video
 
 try:
@@ -119,6 +121,7 @@ class DocumentaryRenderer:
         self.work_dir = Path(str(p_cfg.get("work_dir") or "/tmp/docu_work"))
         self.build_dir = self.work_dir / "build"
         self.build_dir.mkdir(parents=True, exist_ok=True)
+        self.asset_records: List[Dict[str, Any]] = []
 
         self.width = int(r_cfg.get("output_width") or 1920)
         self.height = int(r_cfg.get("output_height") or 1080)
@@ -129,9 +132,13 @@ class DocumentaryRenderer:
         self.preset = str(r_cfg.get("preset") or "medium")
         self.max_scene_sec = float(r_cfg.get("max_scene_duration_seconds") or 60)
         self.timeout_sec = int(r_cfg.get("timeout_seconds") or 90)
+        self.cinematic_grade_enabled = bool(r_cfg.get("cinematic_grade_enabled", True))
+        self.transition_seconds = max(0.0, min(0.8, float(r_cfg.get("transition_seconds") or 0.25)))
+        self._last_transition_overlap = 0.0
 
         m_cfg = v_cfg.get("motion_graphics") if isinstance(v_cfg.get("motion_graphics"), dict) else {}
         self.enable_captions = bool(m_cfg.get("enable_captions", True))
+        self.voice_records: List[Dict[str, Any]] = []
 
         if VoiceEngine is not None:
             try:
@@ -156,6 +163,7 @@ class DocumentaryRenderer:
         out_audio: Path,
         fallback_sec: float,
     ) -> Tuple[Optional[str], float]:
+        self._last_voice_meta = {"cues": [], "boundary_transcript": "", "alignment_mode": "unverified"}
         if self.voice_engine is not None:
             for method_name in ("synthesize", "generate_audio", "speak", "text_to_speech"):
                 fn = getattr(self.voice_engine, method_name, None)
@@ -170,6 +178,11 @@ class DocumentaryRenderer:
                             cand = str(res.get("audio_path") or res.get("path") or out_audio)
                             if res.get("duration_seconds") is not None:
                                 hinted_dur = float(res["duration_seconds"])
+                            self._last_voice_meta = {
+                                "cues": list(res.get("cues") or []),
+                                "boundary_transcript": str(res.get("boundary_transcript") or ""),
+                                "alignment_mode": str(res.get("alignment_mode") or "unverified"),
+                            }
                         elif res is not None:
                             audio_attr = getattr(res, "audio_path", None) or getattr(res, "path", None)
                             if audio_attr:
@@ -177,6 +190,11 @@ class DocumentaryRenderer:
                             dur_attr = getattr(res, "duration_seconds", None)
                             if dur_attr is not None:
                                 hinted_dur = float(dur_attr)
+                            self._last_voice_meta = {
+                                "cues": list(getattr(res, "cues", []) or []),
+                                "boundary_transcript": str(getattr(res, "boundary_transcript", "") or ""),
+                                "alignment_mode": str(getattr(res, "alignment_mode", "unverified") or "unverified"),
+                            }
 
                         if os.path.exists(cand) and os.path.getsize(cand) > 512:
                             dur = _probe_media_duration(
@@ -189,6 +207,22 @@ class DocumentaryRenderer:
 
         logger.error("Narration synthesis failed; refusing to substitute silent audio")
         return None, max(3.0, fallback_sec)
+
+    @staticmethod
+    def _wrap_text_by_pixels(draw: Any, text: str, font: Any, max_width: int) -> List[str]:
+        words = str(text or "").split()
+        lines: List[str] = []
+        current = ""
+        for word in words:
+            candidate = f"{current} {word}".strip()
+            if not current or draw.textbbox((0, 0), candidate, font=font)[2] <= max_width:
+                current = candidate
+            else:
+                lines.append(current)
+                current = word
+        if current:
+            lines.append(current)
+        return lines
 
     def _create_graphic_slide(self, scene: Dict[str, Any], out_img: Path) -> str:
         v_type = str(scene.get("visual_type") or "board_sketch")
@@ -240,11 +274,21 @@ class DocumentaryRenderer:
         if Image is not None and ImageDraw is not None:
             img = Image.new("RGB", (self.width, self.height), color=(17, 24, 39))
             draw = ImageDraw.Draw(img)
-            header_font = _get_font(46)
-            body_font = _get_font(32)
+            header_size = 46
+            header_font = _get_font(header_size)
+            available_width = self.width - 220
+            title_lines = self._wrap_text_by_pixels(draw, title_txt, header_font, available_width)
+            while len(title_lines) > 2 and header_size > 30:
+                header_size -= 4
+                header_font = _get_font(header_size)
+                title_lines = self._wrap_text_by_pixels(draw, title_txt, header_font, available_width)
+            body_font = _get_font(30)
 
             draw.rectangle([48, 48, self.width - 48, self.height - 48], outline=(245, 158, 11), width=4)
-            draw.text((100, 95), title_txt[:60], fill=(245, 158, 11), font=header_font)
+            title_y = 88
+            for title_line in title_lines[:2]:
+                draw.text((100, title_y), title_line, fill=(245, 158, 11), font=header_font)
+                title_y += header_size + 14
 
             if v_type == "live_route_map":
                 waypoints = scene.get("map_waypoints") or ["Origin", "Corridor", "Destination"]
@@ -257,10 +301,15 @@ class DocumentaryRenderer:
                     draw.text((x_pos - 70, y_mid + 34), str(wp)[:22], fill=(249, 250, 251), font=body_font)
             else:
                 lines = scene.get("board_lines") or [str(scene.get("narration") or "")[:90]]
-                y_cur = 210
+                y_cur = max(210, title_y + 20)
                 for line in lines[:5]:
-                    draw.text((110, y_cur), f"• {str(line)[:72]}", fill=(249, 250, 251), font=body_font)
-                    y_cur += 72
+                    wrapped = self._wrap_text_by_pixels(draw, f"• {str(line)}", body_font, self.width - 260)
+                    for row in wrapped:
+                        if y_cur > self.height - 100:
+                            break
+                        draw.text((110, y_cur), row, fill=(249, 250, 251), font=body_font)
+                        y_cur += 46
+                    y_cur += 14
 
             img.save(str(out_img))
             return str(out_img)
@@ -284,12 +333,28 @@ class DocumentaryRenderer:
         fallbacks = list(scene.get("fallback_queries") or [])
 
         media_path: Optional[str] = None
-        if v_type not in ("board_sketch", "math_visual", "live_route_map"):
+        visual_mode = str(scene.get("visual_mode") or "").lower()
+        if visual_mode == "graphic":
+            media_path = self._create_graphic_slide(scene, self.build_dir / f"graphic_{idx:03d}.png")
+        elif visual_mode in {"broll", "stock", "archive"}:
+            fetch_with_rights = getattr(self.footage, "fetch_media_with_provenance", None)
+            if callable(fetch_with_rights):
+                found = fetch_with_rights(query=query, media_type="video", fallback_queries=fallbacks)
+                if not found:
+                    found = fetch_with_rights(query=query, media_type="image", fallback_queries=fallbacks)
+                if found:
+                    media_path, provenance = found
+                    provenance["scene_id"] = str(scene.get("scene_number") or idx)
+                    self.asset_records.append(provenance)
+        elif v_type not in ("board_sketch", "math_visual", "live_route_map"):
             media_path = self.footage.fetch_media(query=query, media_type="video", fallback_queries=fallbacks)
             if not media_path:
                 media_path = self.footage.fetch_media(query=query, media_type="image", fallback_queries=fallbacks)
 
         if not media_path:
+            if visual_mode in {"broll", "stock", "archive"}:
+                logger.error("Scene %d has no verified, licensed visual asset; refusing a generic slide fallback", idx)
+                return None
             slide_img = self.build_dir / f"slide_{idx:03d}.png"
             media_path = self._create_graphic_slide(scene, slide_img)
 
@@ -303,7 +368,7 @@ class DocumentaryRenderer:
         if is_video:
             cmd.extend(["-stream_loop", "-1", "-i", media_path])
         else:
-            cmd.extend(["-loop", "1", "-i", media_path])
+            cmd.extend(["-loop", "1", "-framerate", str(self.fps), "-i", media_path])
 
         if audio_path and os.path.exists(audio_path):
             cmd.extend(["-i", audio_path])
@@ -314,12 +379,16 @@ class DocumentaryRenderer:
                 f"crop={self.width}:{self.height},fps={self.fps},format=yuv420p"
             )
         else:
-            zoom_expr = "min(zoom+0.0008,1.15)" if v_type in ("parallax_25d", "render_3d") else "min(zoom+0.0004,1.08)"
+            zoom_expr = "min(1+on*0.0008,1.15)" if v_type in ("parallax_25d", "render_3d") else "min(1+on*0.0004,1.08)"
             vf = (
                 f"scale=2560:1440:force_original_aspect_ratio=increase,crop=2560:1440,"
-                f"zoompan=z='{zoom_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                f"d={max(1, int(duration * self.fps))}:s={self.width}x{self.height}:fps={self.fps},format=yuv420p"
+                f"zoompan=z='{zoom_expr}':x='(iw-iw/zoom)*(0.5+0.48*sin(on/45))':"
+                f"y='(ih-ih/zoom)*(0.5+0.30*cos(on/65))':"
+                f"d=1:s={self.width}x{self.height}:fps={self.fps},format=yuv420p"
             )
+
+        if self.cinematic_grade_enabled:
+            vf += ",eq=contrast=1.04:saturation=1.05:brightness=0.0,colorbalance=rs=0.01:bs=-0.01:rm=0.005:bm=-0.005"
 
         if self.enable_captions and cap_text:
             vf += (
@@ -377,6 +446,50 @@ class DocumentaryRenderer:
                 pass
         return None
 
+    def _assemble_transition_clips(self, clip_paths: List[str], output_path: Path) -> bool:
+        """Encode scene clips with a restrained fade-through-black and matched audio crossfades."""
+        self._last_transition_overlap = 0.0
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg or not clip_paths:
+            return False
+        if len(clip_paths) == 1:
+            shutil.copy2(clip_paths[0], output_path)
+            return output_path.is_file() and output_path.stat().st_size > 1024
+        durations = [_probe_media_duration(path, fallback=0.0) for path in clip_paths]
+        if any(value <= 0.5 for value in durations):
+            return False
+        transition = min(self.transition_seconds, max(0.0, min(durations) / 3.0))
+        if transition <= 0.01:
+            return False
+        command: List[str] = [ffmpeg, "-y"]
+        for clip in clip_paths:
+            command.extend(["-i", str(clip)])
+        filters: List[str] = []
+        video_label, audio_label = "0:v", "0:a"
+        combined_duration = durations[0]
+        for index in range(1, len(clip_paths)):
+            v_next, a_next = f"v{index}", f"a{index}"
+            offset = max(0.0, combined_duration - transition)
+            filters.append(f"[{video_label}][{index}:v]xfade=transition=fadeblack:duration={transition:.3f}:offset={offset:.3f}[{v_next}]")
+            filters.append(f"[{audio_label}][{index}:a]acrossfade=d={transition:.3f}:c1=tri:c2=tri[{a_next}]")
+            video_label, audio_label = v_next, a_next
+            combined_duration += durations[index] - transition
+        filters.append(f"[{audio_label}]alimiter=limit=0.70:attack=5:release=50:level=disabled[aout]")
+        command.extend([
+            "-filter_complex", ";".join(filters), "-map", f"[{video_label}]", "-map", "[aout]",
+            "-c:v", self.video_codec, "-preset", self.preset, "-crf", str(self.crf),
+            "-c:a", self.audio_codec, "-movflags", "+faststart", str(output_path),
+        ])
+        try:
+            subprocess.run(command, check=True, capture_output=True, timeout=min(1800, max(300, int(combined_duration * 2))))
+            success = output_path.is_file() and output_path.stat().st_size > 1024
+            if success:
+                self._last_transition_overlap = transition
+            return success
+        except Exception as exc:
+            logger.error("Transition assembly failed: %s", exc)
+            return False
+
     def _create_thumbnail(self, plan: Dict[str, Any], out_thumb: Path) -> str:
         topic_title = str(plan.get("title") or plan.get("topic") or "Documentary")
         if self.thumb_engine is not None:
@@ -421,9 +534,13 @@ class DocumentaryRenderer:
         img.save(str(out_thumb))
         return str(out_thumb)
 
-    def render_documentary(self, plan: Dict[str, Any], output_stem: str = "documentary_out") -> Dict[str, str]:
+    def render_documentary(self, plan: Dict[str, Any], output_stem: str = "documentary_out") -> Dict[str, Any]:
         scenes = list(plan.get("scenes") or [])
         clip_paths: List[str] = []
+        scene_durations: List[float] = []
+        scene_cues: List[List[Dict[str, Any]]] = []
+        self.voice_records = []
+        self.asset_records = []
 
         for idx, sc in enumerate(scenes, start=1):
             if not isinstance(sc, dict):
@@ -438,10 +555,22 @@ class DocumentaryRenderer:
             if not audio_path:
                 raise RuntimeError(f"Scene {idx} has no usable narration audio")
             scene_dur = max(5.0, min(self.max_scene_sec + 10.0, actual_dur if audio_path else base_dur))
+            voice_meta = dict(self._last_voice_meta)
+            scene_id = str(sc.get("scene_number") or idx)
+            self.voice_records.append({
+                "scene_id": scene_id,
+                "script": narration,
+                "boundary_transcript": str(voice_meta.get("boundary_transcript") or ""),
+                "alignment_mode": str(voice_meta.get("alignment_mode") or "unverified"),
+                "cues": list(voice_meta.get("cues") or []),
+                "audio_duration_seconds": round(scene_dur, 3),
+            })
+            scene_cues.append(list(voice_meta.get("cues") or []))
 
             clip = self._build_scene_clip(sc, idx=idx, audio_path=audio_path, duration=scene_dur)
             if clip:
                 clip_paths.append(clip)
+                scene_durations.append(scene_dur)
 
         final_video = self.build_dir / f"{output_stem}.mp4"
         thumb_file = self.build_dir / f"{output_stem}.png"
@@ -449,43 +578,25 @@ class DocumentaryRenderer:
 
         ffmpeg = shutil.which("ffmpeg")
         if ffmpeg and clip_paths:
-            concat_list = self.build_dir / "concat_list.txt"
-            concat_list.write_text(
-                "\n".join(f"file '{Path(p).resolve()}'" for p in clip_paths) + "\n",
-                encoding="utf-8",
-            )
-            concat_timeout = min(900, max(300, len(clip_paths) * 25))
-            try:
-                subprocess.run(
-                    [
-                        ffmpeg,
-                        "-y",
-                        "-f",
-                        "concat",
-                        "-safe",
-                        "0",
-                        "-i",
-                        str(concat_list),
-                        "-c:v",
-                        self.video_codec,
-                        "-preset",
-                        self.preset,
-                        "-crf",
-                        str(self.crf),
-                        "-c:a",
-                        self.audio_codec,
-                        str(final_video),
-                    ],
-                    check=True,
-                    capture_output=True,
-                    timeout=concat_timeout,
-                )
-            except Exception as exc:
-                logger.error("Final concat failed, copying first available clip: %s", exc)
-                shutil.copy2(clip_paths[0], final_video)
+            assembled = self._assemble_transition_clips(clip_paths, final_video)
+            if not assembled:
+                concat_list = self.build_dir / "concat_list.txt"
+                concat_list.write_text("\n".join(f"file '{Path(p).resolve()}'" for p in clip_paths) + "\n", encoding="utf-8")
+                try:
+                    subprocess.run(
+                        [ffmpeg, "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list),
+                         "-c:v", self.video_codec, "-preset", self.preset, "-crf", str(self.crf),
+                         "-c:a", self.audio_codec, str(final_video)],
+                        check=True, capture_output=True, timeout=min(1200, max(300, len(clip_paths) * 25)),
+                    )
+                except Exception as exc:
+                    logger.error("Final concat failed: %s", exc)
+                    shutil.copy2(clip_paths[0], final_video)
         elif clip_paths:
+            self._last_transition_overlap = 0.0
             shutil.copy2(clip_paths[0], final_video)
         else:
+            self._last_transition_overlap = 0.0
             fallback_slide = self._create_graphic_slide(
                 {"visual_type": "board_sketch", "on_screen_text": plan.get("title") or "Documentary"},
                 self.build_dir / "emergency_slide.png",
@@ -530,8 +641,89 @@ class DocumentaryRenderer:
         if not qc.get("ok"):
             raise RuntimeError("Rendered documentary failed quality checks: " + "; ".join(qc.get("errors") or []))
 
+        subtitle_path = self.build_dir / f"{output_stem}.srt"
+        research_path = self.build_dir / f"{output_stem}_research_packet.json"
+        rights_path = self.build_dir / f"{output_stem}_assets_manifest.json"
+        voice_manifest_path = self.build_dir / f"{output_stem}_voice_manifest.json"
+        transition_overlap = float(getattr(self, "_last_transition_overlap", 0.0) or 0.0)
+        scene_offsets: List[float] = []
+        offset = 0.0
+        for scene_index, duration in enumerate(scene_durations):
+            scene_offsets.append(offset)
+            offset += duration - (transition_overlap if scene_index < len(scene_durations) - 1 else 0.0)
+        timeline: List[Dict[str, Any]] = []
+        for scene_index, scene in enumerate(scenes):
+            if not isinstance(scene, dict) or scene_index >= len(scene_durations):
+                continue
+            start = scene_offsets[scene_index]
+            duration = scene_durations[scene_index]
+            timeline.append({
+                "scene_number": str(scene.get("scene_number") or scene_index + 1),
+                "stage": str(scene.get("stage") or ""),
+                "start_seconds": round(start, 3),
+                "end_seconds": round(start + duration, 3),
+                "duration_seconds": round(duration, 3),
+                "narration": str(scene.get("narration") or ""),
+                "claim_ids": list(scene.get("claim_ids") or []),
+            })
+        timeline_path = self.build_dir / f"{output_stem}_timeline.json"
+        timeline_path.write_text(json.dumps(timeline, ensure_ascii=False, indent=2), encoding="utf-8")
+        write_srt(plan, scene_durations, subtitle_path, scene_cues=scene_cues, scene_offsets=scene_offsets)
+        packet = plan.get("research_packet") if isinstance(plan.get("research_packet"), dict) else {}
+        research_path.write_text(json.dumps(packet, ensure_ascii=False, indent=2), encoding="utf-8")
+        rights_path.write_text(json.dumps({"schema_version": 1, "assets": self.asset_records}, ensure_ascii=False, indent=2), encoding="utf-8")
+        voice_manifest_path.write_text(json.dumps({"schema_version": 1, "provider": "Edge TTS word boundaries when available; sentence-boundary timing otherwise", "scenes": self.voice_records}, ensure_ascii=False, indent=2), encoding="utf-8")
+        thumbnail_qc = validate_thumbnail(thumb_file, format_type="long")
+        if not thumbnail_qc.get("ok"):
+            raise RuntimeError("Rendered thumbnail failed quality checks: " + "; ".join(thumbnail_qc.get("errors") or []))
+        if packet:
+            self._burn_subtitles(final_video, subtitle_path)
+            qc = validate_video(str(final_video), profile="long", config=self.config)
+            if not qc.get("ok"):
+                raise RuntimeError("Captioned documentary failed technical checks: " + "; ".join(qc.get("errors") or []))
+            package_qc = validate_content_package(
+                plan, packet, str(rights_path), str(subtitle_path),
+                expected_duration=_probe_media_duration(str(final_video)), profile="long",
+                thumbnail_path=str(thumb_file), voice_manifest=str(voice_manifest_path),
+            )
+            if not package_qc.get("ok"):
+                raise RuntimeError("Rendered content package failed validation: " + "; ".join(package_qc.get("errors") or []))
+        else:
+            package_qc = {"ok": True, "mode": "legacy_no_research_packet"}
+
         return {
             "video_path": str(final_video),
             "thumbnail_path": str(thumb_file),
             "scene_count": str(len(clip_paths)),
+            "subtitle_path": str(subtitle_path),
+            "research_packet_path": str(research_path),
+            "rights_manifest_path": str(rights_path),
+            "voice_manifest_path": str(voice_manifest_path),
+            "timeline_path": str(timeline_path),
+            "timeline": timeline,
+            "thumbnail_qc": thumbnail_qc,
+            "content_qc": package_qc,
         }
+
+    def _burn_subtitles(self, video_path: Path, subtitle_path: Path) -> None:
+        ffmpeg = shutil.which("ffmpeg")
+        if not ffmpeg:
+            raise RuntimeError("FFmpeg is required to burn evidence-mode captions into the video")
+        escaped = str(subtitle_path.resolve()).replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+        output = video_path.with_name(video_path.stem + "_captioned.mp4")
+        subtitle_filter = self._subtitle_filter(escaped)
+        command = [
+            ffmpeg, "-y", "-i", str(video_path), "-vf", subtitle_filter,
+            "-c:v", self.video_codec, "-preset", self.preset, "-crf", str(self.crf),
+            "-c:a", "copy", str(output),
+        ]
+        subprocess.run(command, check=True, capture_output=True, timeout=900)
+        if not output.exists() or output.stat().st_size <= 1024:
+            raise RuntimeError("FFmpeg subtitle burn produced no valid output")
+        output.replace(video_path)
+
+    def _subtitle_filter(self, escaped_filename: str) -> str:
+        return (
+            f"subtitles=filename='{escaped_filename}':original_size={self.width}x{self.height}:force_style="
+            "'FontName=DejaVu Sans,FontSize=22,Outline=2,Shadow=1,BorderStyle=1,Alignment=2,MarginV=54'"
+        )

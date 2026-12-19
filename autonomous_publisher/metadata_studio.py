@@ -212,6 +212,33 @@ class MetadataAndThumbnailStudio:
         img = Image.new("RGB", (w, h), color=(11, 17, 30))
         draw = ImageDraw.Draw(img)
 
+        if is_short:
+            for y in range(h):
+                t = y / max(1, h - 1)
+                color = (int(7 + 8 * t), int(13 + 13 * t), int(31 + 28 * t))
+                draw.line((0, y, w, y), fill=color)
+            for index in range(96):
+                x = (index * 211 + 97) % w
+                y = (index * 487 + 137) % h
+                radius = 1 + (1 if index % 11 == 0 else 0)
+                draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=(102, 151, 205))
+            # A simple local orbital-galaxy illustration adds subject-specific visual structure
+            # without fetching stock imagery or relying on a paid image service.
+            center_x, center_y = 540, 1350
+            for index in range(11):
+                rx = 390 - index * 23
+                ry = 220 - index * 12
+                color = (35 + index * 5, 85 + index * 7, 170 + index * 6)
+                draw.arc(
+                    (center_x - rx, center_y - ry, center_x + rx, center_y + ry),
+                    start=12 + index * 7,
+                    end=315 + index * 3,
+                    fill=color,
+                    width=3 + (index % 3),
+                )
+            draw.ellipse((448, 1258, 632, 1442), fill=(24, 38, 76), outline=(244, 194, 72), width=5)
+            draw.ellipse((488, 1298, 592, 1402), fill=(244, 194, 72))
+
         draw.rectangle([28, 28, w - 28, h - 28], outline=(245, 158, 11), width=6)
         draw.rectangle([60, 64, 430, 118], fill=(239, 68, 68))
 
@@ -246,7 +273,7 @@ class MetadataAndThumbnailStudio:
 
         draw.text(
             (68, h - 105),
-            "FULL VISUAL BREAKDOWN",
+            "EVIDENCE, NOT A PHOTOGRAPH" if is_short else "FULL VISUAL BREAKDOWN",
             fill=(16, 185, 129),
             font=sub_font,
         )
