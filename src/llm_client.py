@@ -716,6 +716,7 @@ class LLMClient:
         target_sec = int(doc_cfg.get("target_duration_seconds") or 600)
         scene_count = int(doc_cfg.get("target_scene_count") or 18)
         target_words = int(round(target_sec * float(doc_cfg.get("words_per_second") or 2.35)))
+        average_scene_seconds = int(round(target_sec / max(1, scene_count)))
 
         if research_packet is not None:
             from src.research import validate_research_packet
@@ -757,7 +758,9 @@ class LLMClient:
                 "{\"claims\":[{\"claim_id\":\"CLM-001\",\"text\":\"<precise supported fact>\",\"source_ids\":[\"<valid_source_id_1>\",\"<valid_source_id_2>\"],\"confidence\":\"medium\"}],"
                 "\"scenes\":[{\"stage\":\"hook\",\"hook_duration_seconds\":8,\"claim_ids\":[\"CLM-001\"],\"visual_claim_ids\":[\"CLM-001\"],\"narration\":\"<hook spoken verbatim>\"}]}\n"
                 "Every scene must include claim_ids and visual_claim_ids (the factual claims the image/graphic literally depicts); "
-                "both lists may contain only claim_id values declared in claims, and visual_claim_ids must map the claims actually shown. "
+                "both lists must be non-empty, contain only claim_id values declared in claims, and contain exactly the same IDs. "
+                "Design each visual_brief to literally depict every fact represented by those IDs; if a narrated claim cannot be "
+                "shown directly, revise the scene narration and both ID lists rather than asserting a false visual mapping. "
                 "Every scene must also include stage, narration, duration_seconds, visual_mode (broll or graphic), a concrete "
                 "visual_brief, footage_query, and on_screen_text. The visual_brief must share concrete subject/motif terms with the narration, not generic "
                 "phrases such as 'dramatic visuals'. Do not create numerical chart values unless each item includes "
@@ -765,7 +768,8 @@ class LLMClient:
                 "that is spoken verbatim at the start of scene 1, and hook_duration_seconds from 5 to 15 both at the root and on scene 1. "
                 "If both timing fields are returned, they must match. Scene 1 must have stage 'hook'; then use stages in this order: "
                 "context, mechanism, evidence, turning_point, consequences, payoff. "
-                "The final scene must be payoff. Keep the full narrated plan within 8-12 minutes without padding. "
+                f"The final scene must be payoff. Each duration_seconds must be 8-60; the sum of all scene durations must be {target_sec} seconds "
+                f"(about {average_scene_seconds} seconds per scene) and remain within 480-720 seconds. Keep narration within the target word count without padding. "
                 "Include concrete visual changes between scenes. For a Long plan, target genuine licensed moving-footage B-roll "
                 "for at least 40% of scenes when the subject can be shown; use graphics for evidence-backed maps, data, and "
                 "mechanisms rather than making the entire film text cards. Never imply footage, maps, measurements, or reconstruction "
@@ -776,7 +780,7 @@ class LLMClient:
             try:
                 last_validation_error = ""
                 rejected_draft = ""
-                for attempt in range(3):
+                for attempt in range(4):
                     current_prompt = user_prompt
                     if attempt > 0:
                         current_prompt += (
@@ -786,10 +790,13 @@ class LLMClient:
                             "timing, or quality rules. Use only the exact source IDs listed above. Every factual claim must cite "
                             "at least two distinct sources whose supplied abstracts directly support that claim; never pad a "
                             "citation list with unrelated sources. If two sources do not support a claim, omit or carefully "
-                            "narrow that claim. Every scene's claim_ids and visual_claim_ids must reference declared claim_id "
-                            "values, and visual claims must map only facts actually shown. Include a hook no longer than 35 words, "
+                            "narrow that claim. Every scene's claim_ids and visual_claim_ids must be non-empty lists of declared "
+                            "claim_id values and must contain exactly the same IDs. Revise each visual brief so it literally depicts "
+                            "those facts; if a narrated fact cannot be depicted, revise the narration and both ID lists rather than "
+                            "making a false mapping. Include a hook no longer than 35 words, "
                             "spoken verbatim at the start of scene 1, with matching root/scene-1 duration from 5 to 15 seconds; "
-                            "keep all required stages in order and total scene duration between 480 and 720 seconds.\n\n"
+                            f"keep all required stages in order, use 8-60 seconds per scene, and make the sum of duration_seconds fields "
+                            f"{target_sec} seconds (valid range 480-720; about {average_scene_seconds} seconds per scene).\n\n"
                             f"Deterministic validation errors:\n{last_validation_error}\n\n"
                             f"Rejected draft JSON (may be truncated):\n{rejected_draft}"
                         )
@@ -808,9 +815,9 @@ class LLMClient:
                     else:
                         last_validation_error = "planner response was not valid JSON"
 
-                    if attempt < 2:
+                    if attempt < 3:
                         logger.warning(
-                            "Evidence-backed plan failed validation; requesting constrained correction %s/2: %s",
+                            "Evidence-backed plan failed validation; requesting constrained correction %s/3: %s",
                             attempt + 1,
                             last_validation_error,
                         )
@@ -821,7 +828,7 @@ class LLMClient:
                         )
                         if len(rejected_draft) > 14000:
                             rejected_draft = rejected_draft[:14000] + "...[truncated]"
-                raise RuntimeError("two correction attempts also failed validation: " + last_validation_error)
+                raise RuntimeError("three correction attempts also failed validation: " + last_validation_error)
             except Exception as exc:
                 raise RuntimeError(f"Evidence-backed documentary plan failed; no fallback script is allowed: {exc}") from exc
 
