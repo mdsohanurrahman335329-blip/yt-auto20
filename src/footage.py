@@ -462,6 +462,7 @@ class FootageFetcher:
                         "sha256": digest,
                         "scene_id": "",
                         "rights_status": "license_recorded",
+                        "media_type": "video" if str(ext).lower() in {".mp4", ".mov", ".webm", ".mkv"} else "image",
                         "search_query": q,
                     })
                     return local_path, metadata

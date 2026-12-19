@@ -359,6 +359,9 @@ def validate_cited_plan(plan: Any, packet: Any, minimum_sources_per_claim: int =
         errors.append("plan must contain at least eight scenes")
     stage_words = {"hook", "context", "mechanism", "evidence", "turning_point", "consequences", "payoff"}
     seen_stages: set[str] = set()
+    stage_positions: Dict[str, int] = {}
+    total_scene_seconds = 0.0
+    seen_long_sentences: Dict[str, tuple[int, int]] = {}
     for index, scene in enumerate(scenes, 1):
         if not isinstance(scene, dict):
             errors.append(f"scene {index} is not an object")
@@ -368,6 +371,24 @@ def validate_cited_plan(plan: Any, packet: Any, minimum_sources_per_claim: int =
         stage = re.sub(r"[^a-z0-9_]+", "_", str(scene.get("stage") or "").lower()).strip("_")
         if not narration:
             errors.append(f"scene {index} has no narration")
+        try:
+            scene_duration = float(scene.get("duration_seconds") or 0)
+        except (TypeError, ValueError):
+            scene_duration = 0.0
+        if not math.isfinite(scene_duration) or not 8.0 <= scene_duration <= 60.0:
+            errors.append(f"scene {index} duration must be between 8 and 60 seconds")
+        else:
+            total_scene_seconds += scene_duration
+        for sentence_index, sentence in enumerate(re.split(r"(?<=[.!?])\s+", narration), 1):
+            normalized_sentence = " ".join(re.findall(r"[a-z0-9']+", sentence.lower()))
+            if len(normalized_sentence.split()) >= 12:
+                previous = seen_long_sentences.get(normalized_sentence)
+                if previous:
+                    errors.append(
+                        f"scene {index} repeats a full narration sentence from scene {previous[0]}"
+                    )
+                else:
+                    seen_long_sentences[normalized_sentence] = (index, sentence_index)
         if not refs or not refs.issubset(claim_ids):
             errors.append(f"scene {index} must reference known claim IDs")
         if str(scene.get("visual_mode") or "").lower() not in {"broll", "graphic"}:
@@ -387,21 +408,50 @@ def validate_cited_plan(plan: Any, packet: Any, minimum_sources_per_claim: int =
                 errors.append(f"scene {index} contains a non-numeric chart value")
         if stage:
             seen_stages.add(stage)
+            stage_positions.setdefault(stage, index)
         if index == 1:
             try:
-                hook_duration = float(scene.get("hook_duration_seconds") or scene.get("duration_seconds") or 0)
+                hook_duration = float(scene.get("hook_duration_seconds") or 0)
             except (TypeError, ValueError):
                 hook_duration = 0
-            first_words = len(narration.split())
-            if hook_duration <= 0 or hook_duration > 10:
-                errors.append("opening hook must be explicitly timed within the first 10 seconds")
-            if first_words > 30:
-                errors.append("opening scene narration exceeds 30 words in the hook segment")
+            first_words = len(str(plan.get("hook") or "").split())
+            if not 5.0 <= hook_duration <= 15.0:
+                errors.append("opening hook must be explicitly timed between 5 and 15 seconds")
+            if first_words > 35:
+                errors.append("opening scene narration exceeds 35 words in the hook segment")
             if stage != "hook":
                 errors.append("first scene must be the hook stage")
+            opening = " ".join(narration.lower().split())
+            intro_patterns = (
+                r"^(?:welcome|hello|hi)\b",
+                r"^(?:in this video|in this documentary|today we (?:will|are going to)|before we begin)\b",
+                r"^(?:please )?subscribe\b",
+            )
+            if any(re.search(pattern, opening) for pattern in intro_patterns):
+                errors.append("opening hook starts with intro fluff instead of the documentary subject")
     missing_stages = sorted(stage_words - seen_stages)
     if missing_stages:
         errors.append("story plan is missing required narrative stages: " + ", ".join(missing_stages))
-    if not str(plan.get("hook") or "").strip():
+    ordered_stages = ("hook", "context", "mechanism", "evidence", "turning_point", "consequences", "payoff")
+    for previous, current in zip(ordered_stages, ordered_stages[1:]):
+        if previous in stage_positions and current in stage_positions and stage_positions[previous] >= stage_positions[current]:
+            errors.append(f"narrative stage '{current}' must follow '{previous}'")
+    if scenes and isinstance(scenes[-1], dict):
+        final_stage = re.sub(r"[^a-z0-9_]+", "_", str(scenes[-1].get("stage") or "").lower()).strip("_")
+        if final_stage != "payoff":
+            errors.append("final scene must be the payoff that resolves the opening question")
+    if not 480.0 <= total_scene_seconds <= 720.0:
+        errors.append(f"planned narration duration must total 480-720 seconds; found {total_scene_seconds:.1f}")
+
+    hook = " ".join(str(plan.get("hook") or "").split())
+    if not hook:
         errors.append("plan is missing its explicit hook")
+    elif scenes and isinstance(scenes[0], dict):
+        hook_tokens = re.findall(r"[a-z0-9']+", hook.lower())
+        opening_tokens = re.findall(r"[a-z0-9']+", str(scenes[0].get("narration") or "").lower())
+        if not hook_tokens or opening_tokens[:len(hook_tokens)] != hook_tokens:
+            errors.append("explicit hook must be spoken verbatim at the start of scene 1")
+        curiosity_pattern = r"\?|\b(?:why|what|how|where|when|unseen|mystery|mysterious|unknown|hidden|missing|unexplained|unexpected|surprising|surprise|anomaly|anomalous|puzzle|puzzling|paradox|strange|startling|impossible|vanished|secret)\b"
+        if not re.search(curiosity_pattern, hook.lower()):
+            errors.append("opening hook lacks a question or an explicit curiosity/mystery signal")
     return {"ok": not errors, "errors": errors, "claim_count": len(claims), "scene_count": len(scenes)}

@@ -65,6 +65,88 @@ class CompositionRegressionTests(unittest.TestCase):
         self.assertIn("original_size=1280x720", long_filter)
 
 
+class StageAwareAudioTests(unittest.TestCase):
+    def test_hook_is_more_tense_than_payoff_for_same_topic(self):
+        from src.voice import VoiceEngine
+
+        hook = VoiceEngine.select_sound_profile("a general research finding", stage="hook")
+        payoff = VoiceEngine.select_sound_profile("a general research finding", stage="payoff")
+        self.assertEqual(hook["name"], payoff["name"])
+        self.assertGreater(hook["pulse_hz"], payoff["pulse_hz"])
+        self.assertGreater(hook["noise_vol"], payoff["noise_vol"])
+        self.assertGreater(payoff["pad_vol"], hook["pad_vol"])
+
+    def test_renderer_passes_stage_and_keeps_sound_profile_metadata(self):
+        from src.renderer import DocumentaryRenderer
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            audio = Path(temp_dir) / "narration.wav"
+            audio.write_bytes(b"x" * 1024)
+            engine = Mock()
+            engine.synthesize.return_value = {
+                "audio_path": str(audio), "duration_seconds": 7.0,
+                "sound_profile": "science_tech", "alignment_mode": "estimated",
+            }
+            renderer = object.__new__(DocumentaryRenderer)
+            renderer.voice_engine = engine
+            renderer._last_voice_meta = {}
+            path, duration = renderer._synthesize_scene_audio(
+                "Narration text", audio, 6.0, stage="payoff"
+            )
+            engine.synthesize.assert_called_once_with("Narration text", str(audio), stage="payoff")
+            self.assertEqual(path, str(audio))
+            self.assertGreaterEqual(duration, 6.0)
+            self.assertEqual(renderer._last_voice_meta["sound_profile"], "science_tech")
+
+
+class BrollFallbackTests(unittest.TestCase):
+    def test_missing_scene_clip_aborts_instead_of_producing_partial_documentary(self):
+        from src.renderer import DocumentaryRenderer
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            renderer = object.__new__(DocumentaryRenderer)
+            renderer.build_dir = Path(temp_dir)
+            renderer.max_scene_sec = 60
+            renderer._last_voice_meta = {}
+            renderer._synthesize_scene_audio = Mock(return_value=(str(Path(temp_dir) / "voice.mp3"), 12.0))
+            renderer._build_scene_clip = Mock(return_value=None)
+            with self.assertRaisesRegex(RuntimeError, "refusing to omit it"):
+                renderer.render_documentary({"scenes": [{"narration": "A documented finding changes the explanation.", "duration_seconds": 12}]})
+
+    def test_failed_broll_encode_does_not_fall_back_to_graphic_card(self):
+        from src.renderer import DocumentaryRenderer
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            media = root / "licensed.mp4"
+            media.write_bytes(b"synthetic video fixture")
+            renderer = object.__new__(DocumentaryRenderer)
+            renderer.build_dir = root
+            renderer.footage = SimpleNamespace(fetch_media_with_provenance=lambda **kwargs: (
+                str(media), {"asset_id": "asset-1", "license_family": "pexels"}
+            ))
+            renderer.asset_records = []
+            renderer.width = 1280
+            renderer.height = 720
+            renderer.fps = 10
+            renderer.video_codec = "libx264"
+            renderer.audio_codec = "aac"
+            renderer.preset = "ultrafast"
+            renderer.crf = 28
+            renderer.timeout_sec = 30
+            renderer.cinematic_grade_enabled = False
+            renderer.enable_captions = False
+            renderer._create_graphic_slide = Mock(return_value=str(root / "fallback.png"))
+            scene = {"scene_number": 1, "visual_mode": "broll", "footage_query": "verified subject footage"}
+            with patch("src.renderer.shutil.which", return_value="/mock/ffmpeg"), patch(
+                "src.renderer.subprocess.run", side_effect=subprocess.CalledProcessError(1, ["ffmpeg"])
+            ):
+                result = renderer._build_scene_clip(scene, 1, None, 5.0)
+
+            self.assertIsNone(result)
+            renderer._create_graphic_slide.assert_not_called()
+
+
 class QualityGateTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()

@@ -162,14 +162,21 @@ class DocumentaryRenderer:
         narration: str,
         out_audio: Path,
         fallback_sec: float,
+        stage: Optional[str] = None,
     ) -> Tuple[Optional[str], float]:
-        self._last_voice_meta = {"cues": [], "boundary_transcript": "", "alignment_mode": "unverified"}
+        self._last_voice_meta = {"cues": [], "boundary_transcript": "", "alignment_mode": "unverified", "sound_profile": ""}
         if self.voice_engine is not None:
             for method_name in ("synthesize", "generate_audio", "speak", "text_to_speech"):
                 fn = getattr(self.voice_engine, method_name, None)
                 if callable(fn):
                     try:
-                        res = fn(narration, str(out_audio))
+                        if method_name == "synthesize":
+                            try:
+                                res = fn(narration, str(out_audio), stage=stage)
+                            except TypeError:
+                                res = fn(narration, str(out_audio))
+                        else:
+                            res = fn(narration, str(out_audio))
                         cand = str(out_audio)
                         hinted_dur: Optional[float] = None
                         if isinstance(res, str) and res:
@@ -182,6 +189,7 @@ class DocumentaryRenderer:
                                 "cues": list(res.get("cues") or []),
                                 "boundary_transcript": str(res.get("boundary_transcript") or ""),
                                 "alignment_mode": str(res.get("alignment_mode") or "unverified"),
+                                "sound_profile": str(res.get("sound_profile") or ""),
                             }
                         elif res is not None:
                             audio_attr = getattr(res, "audio_path", None) or getattr(res, "path", None)
@@ -194,6 +202,7 @@ class DocumentaryRenderer:
                                 "cues": list(getattr(res, "cues", []) or []),
                                 "boundary_transcript": str(getattr(res, "boundary_transcript", "") or ""),
                                 "alignment_mode": str(getattr(res, "alignment_mode", "unverified") or "unverified"),
+                                "sound_profile": str(getattr(res, "sound_profile", "") or ""),
                             }
 
                         if os.path.exists(cand) and os.path.getsize(cand) > 512:
@@ -409,6 +418,9 @@ class DocumentaryRenderer:
             if out_clip.exists() and out_clip.stat().st_size > 1024:
                 return str(out_clip)
         except Exception as exc:
+            if visual_mode in {"broll", "stock", "archive"}:
+                logger.error("Scene %d licensed B-roll render failed; refusing graphic-card substitution (%s)", idx, exc)
+                return None
             logger.warning("Scene %d render failed (%s), retrying basic clip", idx, exc)
             try:
                 basic_slide = self._create_graphic_slide(scene, self.build_dir / f"fallback_{idx:03d}.png")
@@ -544,14 +556,16 @@ class DocumentaryRenderer:
 
         for idx, sc in enumerate(scenes, start=1):
             if not isinstance(sc, dict):
-                continue
+                raise RuntimeError(f"Scene {idx} is not a structured scene; refusing a partial documentary")
             narration = str(sc.get("narration") or "").strip()
             if not narration:
                 raise RuntimeError(f"Scene {idx} has no narration text")
             base_dur = float(sc.get("duration_seconds") or 25.0)
             base_dur = max(6.0, min(self.max_scene_sec, base_dur))
             audio_file = self.build_dir / f"voice_{idx:03d}.mp3"
-            audio_path, actual_dur = self._synthesize_scene_audio(narration, audio_file, fallback_sec=base_dur)
+            audio_path, actual_dur = self._synthesize_scene_audio(
+                narration, audio_file, fallback_sec=base_dur, stage=str(sc.get("stage") or "")
+            )
             if not audio_path:
                 raise RuntimeError(f"Scene {idx} has no usable narration audio")
             scene_dur = max(5.0, min(self.max_scene_sec + 10.0, actual_dur if audio_path else base_dur))
@@ -560,6 +574,8 @@ class DocumentaryRenderer:
             self.voice_records.append({
                 "scene_id": scene_id,
                 "script": narration,
+                "stage": str(sc.get("stage") or ""),
+                "sound_profile": str(voice_meta.get("sound_profile") or ""),
                 "boundary_transcript": str(voice_meta.get("boundary_transcript") or ""),
                 "alignment_mode": str(voice_meta.get("alignment_mode") or "unverified"),
                 "cues": list(voice_meta.get("cues") or []),
@@ -571,6 +587,8 @@ class DocumentaryRenderer:
             if clip:
                 clip_paths.append(clip)
                 scene_durations.append(scene_dur)
+            else:
+                raise RuntimeError(f"Scene {idx} failed to render; refusing to omit it from the documentary")
 
         final_video = self.build_dir / f"{output_stem}.mp4"
         thumb_file = self.build_dir / f"{output_stem}.png"

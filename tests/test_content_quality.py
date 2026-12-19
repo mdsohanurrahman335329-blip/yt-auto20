@@ -10,7 +10,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import patch
 from PIL import Image, ImageDraw
 
-from src.content_quality import validate_content_package, validate_rights_manifest, validate_scene_visual_alignment, validate_subtitle_file, validate_thumbnail, write_srt
+from src.content_quality import validate_content_package, validate_moving_footage_coverage, validate_rights_manifest, validate_scene_visual_alignment, validate_subtitle_file, validate_thumbnail, write_srt
 from src.research import ResearchClient, validate_cited_plan, validate_research_packet
 
 
@@ -48,7 +48,7 @@ def sample_plan(packet=None):
                 "A graphic visual of the strange result that opens the mystery."
                 if index == 1 else f"A graphic visual showing the documented finding and mechanics at stage {stage}."
             ),
-            "duration_seconds": 10,
+            "duration_seconds": 60,
             "hook_duration_seconds": 5 if index == 1 else None,
             "hook": "A strange result appears before we know why." if index == 1 else "",
             "narration": "A strange result appears before we know why." if index == 1 else f"This scene explains the documented finding at stage {stage}.",
@@ -88,6 +88,57 @@ class EvidenceAndCaptionTests(unittest.TestCase):
         plan = sample_plan(packet)
         self.assertTrue(validate_research_packet(packet)["ok"])
         self.assertTrue(validate_cited_plan(plan, packet)["ok"])
+
+    def test_weak_intro_and_non_curiosity_hook_are_rejected(self):
+        plan = sample_plan()
+        plan["hook"] = "Welcome to today's documentary about a disputed observation."
+        plan["scenes"][0]["narration"] = plan["hook"]
+        result = validate_cited_plan(plan, plan["research_packet"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("intro fluff" in error for error in result["errors"]))
+        self.assertTrue(any("curiosity/mystery" in error for error in result["errors"]))
+
+    def test_surprising_hook_signal_allows_longer_scene_one_narration(self):
+        plan = sample_plan()
+        plan["hook"] = "A surprising result breaks the expected pattern."
+        plan["scenes"][0]["narration"] = (
+            plan["hook"] + " Researchers compare the original measurements with independent records, "
+            "test alternative explanations, and trace how each result changed the accepted model. "
+            "The final analysis explains the remaining uncertainty and answers the opening question "
+            "with the strongest evidence available."
+        )
+        result = validate_cited_plan(plan, plan["research_packet"])
+        self.assertTrue(result["ok"], result["errors"])
+        self.assertGreater(len(plan["scenes"][0]["narration"].split()), 35)
+
+    def test_hook_must_be_spoken_first_and_timed_between_five_and_fifteen_seconds(self):
+        plan = sample_plan()
+        plan["hook"] = "Why is this result still unexplained?"
+        plan["scenes"][0]["hook_duration_seconds"] = 20
+        result = validate_cited_plan(plan, plan["research_packet"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("spoken verbatim" in error for error in result["errors"]))
+        self.assertTrue(any("between 5 and 15" in error for error in result["errors"]))
+
+    def test_story_stages_must_advance_in_order(self):
+        plan = sample_plan()
+        plan["scenes"][1]["stage"] = "mechanism"
+        plan["scenes"][2]["stage"] = "context"
+        result = validate_cited_plan(plan, plan["research_packet"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("must follow" in error for error in result["errors"]))
+
+    def test_repeated_long_sentence_and_wrong_total_duration_are_rejected(self):
+        plan = sample_plan()
+        repeated = "The evidence reveals a complicated mechanism that changes the entire scientific interpretation."
+        plan["scenes"][1]["narration"] = repeated
+        plan["scenes"][2]["narration"] = repeated
+        for scene in plan["scenes"]:
+            scene["duration_seconds"] = 50
+        result = validate_cited_plan(plan, plan["research_packet"])
+        self.assertFalse(result["ok"])
+        self.assertTrue(any("repeats a full narration sentence" in error for error in result["errors"]))
+        self.assertTrue(any("planned narration duration" in error for error in result["errors"]))
 
     def test_public_page_summaries_do_not_count_as_scholarly_abstracts(self):
         packet = sample_packet()
@@ -267,6 +318,26 @@ class EvidenceAndCaptionTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertTrue(any("no rights-manifest asset" in error for error in result["errors"]))
 
+    def test_long_visual_coverage_requires_verified_video_not_still_images(self):
+        plan = sample_plan()
+        for scene in plan["scenes"][:4]:
+            scene["visual_mode"] = "broll"
+        video_manifest = {"assets": [
+            {"scene_id": str(index), "media_type": "video", "rights_status": "license_recorded"}
+            for index in range(1, 5)
+        ]}
+        passing = validate_moving_footage_coverage(plan, video_manifest)
+        self.assertTrue(passing["ok"], passing["errors"])
+        self.assertEqual(passing["video_scene_count"], 4)
+
+        still_manifest = {"assets": [
+            {"scene_id": str(index), "media_type": "image", "rights_status": "license_recorded"}
+            for index in range(1, 5)
+        ]}
+        failing = validate_moving_footage_coverage(plan, still_manifest)
+        self.assertFalse(failing["ok"])
+        self.assertEqual(failing["video_scene_count"], 0)
+
     def test_invalid_caption_package_blocks_content_gate(self):
         packet = sample_packet()
         plan = sample_plan(packet)
@@ -276,6 +347,7 @@ class EvidenceAndCaptionTests(unittest.TestCase):
             result = validate_content_package(plan, packet, {"assets": []}, bad_srt, expected_duration=80)
             self.assertFalse(result["ok"])
             self.assertTrue(any("subtitles:" in error for error in result["errors"]))
+            self.assertFalse(result["checks"]["moving_footage_coverage"]["ok"])
 
 
 class PublisherContentBlockTests(unittest.TestCase):
@@ -332,6 +404,7 @@ class FootageProvenanceTests(unittest.TestCase):
             self.assertIsNotNone(result)
             path, record = result
             self.assertEqual(record["license_family"], "pexels")
+            self.assertEqual(record["media_type"], "video")
             self.assertEqual(record["creator"], "Photographer Name")
             self.assertEqual(len(record["sha256"]), 64)
             self.assertEqual(Path(path), media)

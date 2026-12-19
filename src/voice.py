@@ -268,8 +268,8 @@ class VoiceEngine:
 
     @staticmethod
     def select_sound_profile(text: str, stage: Optional[str] = None) -> Dict[str, Any]:
-        """Dynamically selects an A-to-Z SFX + harmonic music bed profile from topic/scene words."""
-        blob = f"{stage or ''} {text or ''}".lower()
+        """Select a topic bed, then shape its ambience gently for the story stage."""
+        blob = str(text or "").lower()
         tokens = set(re.findall(r"[a-z0-9']+", blob))
 
         best_profile: Optional[Dict[str, Any]] = None
@@ -288,12 +288,29 @@ class VoiceEngine:
                 best_score = score
                 best_profile = prof
 
-        if best_profile is not None and best_score > 0:
-            return best_profile
+        if best_profile is None or best_score <= 0:
+            digest = hashlib.md5(blob.encode("utf-8")).hexdigest()
+            idx = int(digest[:4], 16) % len(SOUND_PROFILES)
+            best_profile = SOUND_PROFILES[idx]
 
-        digest = hashlib.md5(blob.encode("utf-8")).hexdigest()
-        idx = int(digest[:4], 16) % len(SOUND_PROFILES)
-        return SOUND_PROFILES[idx]
+        profile = dict(best_profile)
+        stage_key = re.sub(r"[^a-z0-9_]+", "_", str(stage or "").lower()).strip("_")
+        stage_mix = {
+            "hook": (1.12, 1.05, 0.96),
+            "context": (0.82, 0.82, 1.02),
+            "mechanism": (0.92, 0.90, 1.00),
+            "evidence": (0.84, 0.82, 1.04),
+            "turning_point": (1.18, 1.08, 0.96),
+            "consequences": (1.08, 1.00, 1.04),
+            "payoff": (0.62, 0.60, 1.12),
+        }.get(stage_key)
+        if stage_mix:
+            pulse_scale, noise_scale, pad_scale = stage_mix
+            profile["pulse_hz"] = max(0.05, min(0.60, float(profile.get("pulse_hz") or 0.18) * pulse_scale))
+            profile["noise_vol"] = max(0.0, min(0.05, float(profile.get("noise_vol") or 0.025) * noise_scale))
+            profile["pad_vol"] = max(0.0, min(0.035, float(profile.get("pad_vol") or 0.022) * pad_scale))
+        profile["stage"] = stage_key
+        return profile
 
     def estimate_duration(self, text: str) -> float:
         words = len(re.findall(r"\b\w+\b", text or ""))
@@ -726,7 +743,7 @@ class VoiceEngine:
             safe_stem = stem_name or "narration"
 
         cache_key = hashlib.sha256(
-            f"{cleaned}|{self.rate}|{self.pitch}|{self.sample_rate}|{self.enable_soundscape}|{profile_name}|{','.join(self.voice_candidates[:2])}|edge-boundary-v2".encode(
+            f"{cleaned}|{self.rate}|{self.pitch}|{self.sample_rate}|{self.enable_soundscape}|{profile_name}|{prof.get('stage', '')}|{','.join(self.voice_candidates[:2])}|edge-boundary-v2".encode(
                 "utf-8"
             )
         ).hexdigest()[:16]

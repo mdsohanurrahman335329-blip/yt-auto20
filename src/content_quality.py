@@ -287,6 +287,60 @@ def validate_rights_manifest(manifest: Any, plan: Optional[Dict[str, Any]] = Non
     return {"ok": not errors, "errors": errors, "asset_count": len(assets)}
 
 
+def validate_moving_footage_coverage(
+    plan: Any,
+    rights_manifest: Any,
+    profile: str = "long",
+    minimum_ratio: float = 0.4,
+) -> Dict[str, Any]:
+    """Require a meaningful share of Long scenes to use verified moving footage, not cards or stills."""
+    if str(profile or "long").lower() in {"short", "reel"}:
+        return {"ok": True, "errors": [], "skipped": True, "reason": "Shorts inherit the selected Long excerpt"}
+    if not isinstance(plan, dict):
+        return {"ok": False, "errors": ["moving-footage coverage requires a documentary plan"], "scene_count": 0}
+    scenes = [scene for scene in (plan.get("scenes") or []) if isinstance(scene, dict)]
+    if not scenes:
+        return {"ok": False, "errors": ["Long plan has no scenes for moving-footage coverage"], "scene_count": 0}
+
+    parsed = _load_json(rights_manifest)
+    assets = parsed.get("assets") if isinstance(parsed, dict) else None
+    assets = [asset for asset in assets if isinstance(asset, dict)] if isinstance(assets, list) else []
+    broll_scene_ids = {
+        str(scene.get("scene_number") or index)
+        for index, scene in enumerate(scenes, 1)
+        if str(scene.get("visual_mode") or "").lower() in {"broll", "stock", "archive"}
+    }
+    moving_scene_ids = {
+        str(asset.get("scene_id"))
+        for asset in assets
+        if str(asset.get("media_type") or "").lower() == "video"
+        and asset.get("rights_status") == "license_recorded"
+        and str(asset.get("scene_id") or "") in broll_scene_ids
+    }
+    used_scene_ids = {
+        str(scene.get("scene_number") or index)
+        for index, scene in enumerate(scenes, 1)
+    }
+    covered_count = len(moving_scene_ids & used_scene_ids)
+    scene_count = len(scenes)
+    ratio = covered_count / scene_count
+    required_count = math.ceil(scene_count * max(0.0, min(1.0, float(minimum_ratio))))
+    errors: List[str] = []
+    if covered_count < required_count:
+        errors.append(
+            f"moving-footage coverage is {covered_count}/{scene_count} scenes ({ratio:.0%}); "
+            f"at least {required_count}/{scene_count} verified video scenes are required"
+        )
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "scene_count": scene_count,
+        "video_scene_count": covered_count,
+        "video_scene_ratio": round(ratio, 3),
+        "required_video_scene_count": required_count,
+    }
+
+
 def validate_short_cited_plan(plan: Any, packet: Any) -> Dict[str, Any]:
     errors: List[str] = []
     packet_check = validate_research_packet(packet)
@@ -335,6 +389,7 @@ def validate_content_package(
         "research": research_validation,
         "citations": citation_validation,
         "rights": rights_validation,
+        "moving_footage_coverage": validate_moving_footage_coverage(plan, rights_manifest, profile=profile),
         "subtitles": subtitle_validation,
         "scene_visual_alignment": validate_scene_visual_alignment(plan),
     }
