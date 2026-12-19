@@ -107,6 +107,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
             "nasa",
             "wikimedia",
             "internet_archive",
+            "inaturalist",
+            "openverse",
         ],
     },
     "llm_providers": {
