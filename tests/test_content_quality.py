@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from PIL import Image, ImageDraw
 
 from src.content_quality import validate_content_package, validate_moving_footage_coverage, validate_rights_manifest, validate_scene_visual_alignment, validate_subtitle_file, validate_thumbnail, write_srt
@@ -69,6 +69,56 @@ def sample_plan(packet=None):
 
 
 class EvidenceAndCaptionTests(unittest.TestCase):
+    @staticmethod
+    def _http_response(status_code, data=None, headers=None, error=None):
+        response = Mock()
+        response.status_code = status_code
+        response.headers = headers or {}
+        response.json.return_value = data or {}
+        if error:
+            response.raise_for_status.side_effect = RuntimeError(error)
+        return response
+
+    def test_research_retries_rate_limit_and_honors_retry_after(self):
+        client = ResearchClient()
+        limited = self._http_response(429, headers={"Retry-After": "1.25"})
+        success = self._http_response(200, data={"results": []})
+        client.session = Mock()
+        client.session.get.side_effect = [limited, success]
+
+        with patch("src.research.time.sleep") as sleep:
+            result = client._get_json("https://example.test/works", {"search": "topic"})
+
+        self.assertEqual(result, {"results": []})
+        self.assertEqual(client.session.get.call_count, 2)
+        sleep.assert_called_once_with(1.25)
+
+    def test_research_rate_limit_retries_are_bounded_and_fail_closed(self):
+        client = ResearchClient()
+        limited_responses = [self._http_response(429, error="HTTP 429") for _ in range(3)]
+        client.session = Mock()
+        client.session.get.side_effect = limited_responses
+
+        with patch("src.research.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
+                client._get_json("https://example.test/works", {"search": "topic"})
+
+        self.assertEqual(client.session.get.call_count, 3)
+        self.assertEqual([args.args[0] for args in sleep.call_args_list], [0.5, 1.0])
+
+    def test_research_does_not_retry_other_http_errors(self):
+        client = ResearchClient()
+        not_found = self._http_response(404, error="HTTP 404")
+        client.session = Mock()
+        client.session.get.return_value = not_found
+
+        with patch("src.research.time.sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+                client._get_json("https://example.test/works", {"search": "topic"})
+
+        self.assertEqual(client.session.get.call_count, 1)
+        sleep.assert_not_called()
+
     def test_api_record_merge_marks_scholarly_abstracts_explicitly(self):
         merged = ResearchClient._merge_records([{
             "doi": "10.5555/merge.1",

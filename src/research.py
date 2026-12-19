@@ -8,7 +8,9 @@ import json
 import logging
 import math
 import re
+import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
@@ -123,8 +125,32 @@ class ResearchClient:
     def _get_json(self, endpoint: str, params: Dict[str, Any]) -> Dict[str, Any]:
         if self.session is None:
             raise ResearchError("requests package is unavailable")
-        response = self.session.get(endpoint, params=params, timeout=self.timeout)
-        response.raise_for_status()
+        response = None
+        for attempt in range(3):
+            response = self.session.get(endpoint, params=params, timeout=self.timeout)
+            if response.status_code != 429:
+                response.raise_for_status()
+                break
+            if attempt == 2:
+                response.raise_for_status()
+            retry_after = (response.headers or {}).get("Retry-After")
+            delay = min(0.5 * (2 ** attempt), 2.0)
+            if retry_after:
+                try:
+                    retry_seconds = float(retry_after)
+                    if math.isfinite(retry_seconds):
+                        delay = max(0.0, retry_seconds)
+                except (TypeError, ValueError):
+                    try:
+                        retry_at = parsedate_to_datetime(str(retry_after))
+                        if retry_at.tzinfo is None:
+                            retry_at = retry_at.replace(tzinfo=timezone.utc)
+                        delay = max(0.0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+                    except (TypeError, ValueError, OverflowError):
+                        pass
+            time.sleep(min(delay, 5.0))
+        if response is None:  # pragma: no cover - loop always performs at least one request
+            raise ResearchError("Research API request did not execute")
         data = response.json()
         if not isinstance(data, dict):
             raise ResearchError("Research API returned a non-object JSON response")
