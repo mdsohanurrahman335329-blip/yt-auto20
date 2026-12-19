@@ -233,12 +233,31 @@ def _normalize_evidence_plan(raw_obj: Any, topic: str, target_sec: int, research
             "confidence": str(item.get("confidence") or "unrated").strip(),
         })
     scenes = []
+    root_hook_duration = raw_obj.get("hook_duration_seconds")
     for index, item in enumerate(raw_obj.get("scenes") or [], 1):
         if not isinstance(item, dict):
             continue
         mode = str(item.get("visual_mode") or "broll").strip().lower()
         if mode not in {"broll", "graphic"}:
             mode = "broll"
+        hook_duration = item.get("hook_duration_seconds")
+        if index == 1 and hook_duration is not None and root_hook_duration is not None:
+            both_numeric = (
+                isinstance(hook_duration, (int, float))
+                and not isinstance(hook_duration, bool)
+                and isinstance(root_hook_duration, (int, float))
+                and not isinstance(root_hook_duration, bool)
+            )
+            if not both_numeric or float(hook_duration) != float(root_hook_duration):
+                raise RuntimeError("root and scene-1 hook_duration_seconds fields must be numeric and match")
+        if (
+            index == 1
+            and hook_duration is None
+            and isinstance(root_hook_duration, (int, float))
+            and not isinstance(root_hook_duration, bool)
+            and 5.0 <= float(root_hook_duration) <= 15.0
+        ):
+            hook_duration = root_hook_duration
         scenes.append({
             "scene_number": index,
             "stage": str(item.get("stage") or "evidence").strip().lower().replace(" ", "_"),
@@ -246,7 +265,7 @@ def _normalize_evidence_plan(raw_obj: Any, topic: str, target_sec: int, research
             "visual_mode": mode,
             "visual_brief": " ".join(str(item.get("visual_brief") or "").split())[:240],
             "duration_seconds": max(8, min(60, int(item.get("duration_seconds") or 30))),
-            "hook_duration_seconds": item.get("hook_duration_seconds"),
+            "hook_duration_seconds": hook_duration,
             "hook": " ".join(str(item.get("hook") or "").split())[:220],
             "narration": " ".join(str(item.get("narration") or "").split()),
             "claim_ids": [str(x).strip() for x in (item.get("claim_ids") or []) if str(x).strip()],
@@ -262,7 +281,11 @@ def _normalize_evidence_plan(raw_obj: Any, topic: str, target_sec: int, research
         "title": " ".join(str(raw_obj.get("title") or topic).split())[:120],
         "topic": topic,
         "hook": " ".join(str(raw_obj.get("hook") or (scenes[0].get("hook") if scenes else "")).split()),
-        "hook_duration_seconds": raw_obj.get("hook_duration_seconds"),
+        "hook_duration_seconds": (
+            raw_obj.get("hook_duration_seconds")
+            if raw_obj.get("hook_duration_seconds") is not None
+            else (scenes[0].get("hook_duration_seconds") if scenes else None)
+        ),
         "narrative_arc": raw_obj.get("narrative_arc") if isinstance(raw_obj.get("narrative_arc"), list) else [],
         "target_duration_seconds": target_sec,
         "claims": claims,
@@ -719,13 +742,15 @@ class LLMClient:
                 "stock cliffhanger phrases, generic filler, invented stakes, and questions whose answers are already obvious. "
                 "Keep narration natural, concise, spoken-English friendly, and explicit about what is known, inferred, or unknown.\n"
                 "For every factual claim, include claim_id, precise text, at least two valid source_ids, and confidence. "
-                "Every scene must include claim_ids, visual_claim_ids (the factual claims the image/graphic literally depicts), "
-                "stage, narration, duration_seconds, visual_mode (broll or graphic), a concrete visual_brief, footage_query "
-                "and on_screen_text. The visual_brief must share concrete subject/motif terms with the narration, not generic "
+                "Every scene must include claim_ids and visual_claim_ids (the factual claims the image/graphic literally depicts); "
+                "both lists may contain only claim_id values declared in claims, and visual_claim_ids must map the claims actually shown. "
+                "Every scene must also include stage, narration, duration_seconds, visual_mode (broll or graphic), a concrete "
+                "visual_brief, footage_query, and on_screen_text. The visual_brief must share concrete subject/motif terms with the narration, not generic "
                 "phrases such as 'dramatic visuals'. Do not create numerical chart values unless each item includes "
                 "source_claim_id. Label illustrative reconstruction clearly. The first scene must include a separate hook string "
-                "that is spoken verbatim at the start of scene 1, and hook_duration_seconds from 5 to 15. Scene 1 must be a hook; "
-                "put the stages in this order: context, mechanism, evidence, turning_point, consequences, payoff. "
+                "that is spoken verbatim at the start of scene 1, and hook_duration_seconds from 5 to 15 both at the root and on scene 1. "
+                "If both timing fields are returned, they must match. Scene 1 must have stage 'hook'; then use stages in this order: "
+                "context, mechanism, evidence, turning_point, consequences, payoff. "
                 "The final scene must be payoff. Keep the full narrated plan within 8-12 minutes without padding. "
                 "Include concrete visual changes between scenes. For a Long plan, target genuine licensed moving-footage B-roll "
                 "for at least 40% of scenes when the subject can be shown; use graphics for evidence-backed maps, data, and "
@@ -735,9 +760,51 @@ class LLMClient:
                 "claims, scenes, thumbnail_prompt."
             )
             try:
-                raw_text = self.generate_text(system_prompt=system_prompt, user_prompt=user_prompt)
-                parsed = _extract_json_block(raw_text)
-                return _normalize_evidence_plan(parsed, topic=topic, target_sec=target_sec, research_packet=research_packet)
+                last_validation_error = ""
+                for attempt in range(2):
+                    raw_text = self.generate_text(system_prompt=system_prompt, user_prompt=user_prompt)
+                    parsed = _extract_json_block(raw_text)
+                    if parsed is not None:
+                        try:
+                            return _normalize_evidence_plan(
+                                parsed,
+                                topic=topic,
+                                target_sec=target_sec,
+                                research_packet=research_packet,
+                            )
+                        except Exception as exc:
+                            last_validation_error = str(exc)
+                    else:
+                        last_validation_error = "planner response was not valid JSON"
+
+                    if attempt == 0:
+                        logger.warning(
+                            "Evidence-backed plan failed validation; requesting one constrained correction: %s",
+                            last_validation_error,
+                        )
+                        rejected_draft = (
+                            json.dumps(parsed, ensure_ascii=False)
+                            if parsed is not None
+                            else str(raw_text or "")
+                        )
+                        if len(rejected_draft) > 14000:
+                            rejected_draft = rejected_draft[:14000] + "...[truncated]"
+                        user_prompt += (
+                            "\n\nCORRECTION REQUIRED: your previous response failed deterministic validation. "
+                            "Return a complete replacement JSON object only. Correct every validator error below; "
+                            "do not weaken or bypass evidence, rights, visual, narrative, timing, or quality rules. "
+                            "Use only source IDs from the supplied research packet. Every factual claim must cite at "
+                            "least two distinct sources whose supplied abstracts directly support that claim; never "
+                            "pad a citation list with unrelated sources. If two sources do not support a claim, omit "
+                            "or carefully narrow that claim. Every scene must reference existing claim IDs. Include "
+                            "a concise, curiosity-led hook of at most 35 words, with a 5-15 second hook duration; "
+                            "make it the verbatim start of scene 1, whose stage is hook. Include all required stages "
+                            "in order (hook, context, mechanism, evidence, turning_point, consequences, payoff), "
+                            "make the last scene payoff, and keep total scene duration between 480 and 720 seconds.\n\n"
+                            f"Deterministic validation errors:\n{last_validation_error}\n\n"
+                            f"Rejected draft JSON (may be truncated):\n{rejected_draft}"
+                        )
+                raise RuntimeError("one correction attempt also failed validation: " + last_validation_error)
             except Exception as exc:
                 raise RuntimeError(f"Evidence-backed documentary plan failed; no fallback script is allowed: {exc}") from exc
 

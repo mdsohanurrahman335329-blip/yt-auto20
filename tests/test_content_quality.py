@@ -171,12 +171,76 @@ class EvidenceAndCaptionTests(unittest.TestCase):
         }
         client = object.__new__(LLMClient)
         client.config = {"documentary": {"target_duration_seconds": 600, "target_scene_count": 18, "words_per_second": 2.35}}
-        client.generate_text = lambda **kwargs: json.dumps(raw)
+        calls = []
+
+        def constant_response(**kwargs):
+            calls.append(kwargs)
+            return json.dumps(raw)
+
+        client.generate_text = constant_response
         good = client.generate_documentary_plan("Sample topic", research_packet=packet)
         self.assertEqual(good["source"], "research_grounded_llm")
         raw["claims"][0]["source_ids"] = ["SRC-1", "not-a-source"]
+        calls.clear()
         with self.assertRaisesRegex(RuntimeError, "no fallback script is allowed"):
             client.generate_documentary_plan("Sample topic", research_packet=packet)
+        self.assertEqual(len(calls), 2)
+
+    def test_evidence_mode_planner_retries_one_invalid_draft_with_validator_feedback(self):
+        from src.llm_client import LLMClient
+
+        packet = sample_packet()
+        valid_plan = sample_plan(packet)
+        valid_raw = {
+            "title": valid_plan["title"], "hook": valid_plan["hook"], "hook_duration_seconds": 5,
+            "narrative_arc": ["hook", "context", "mechanism", "evidence", "turning_point", "consequences", "payoff"],
+            "claims": valid_plan["claims"], "scenes": valid_plan["scenes"], "thumbnail_prompt": "Evidence-led visual",
+        }
+        invalid_raw = json.loads(json.dumps(valid_raw))
+        invalid_raw["claims"][0]["source_ids"] = ["SRC-1", "not-a-source"]
+        responses = [json.dumps(invalid_raw), json.dumps(valid_raw)]
+        prompts = []
+
+        client = object.__new__(LLMClient)
+        client.config = {"documentary": {"target_duration_seconds": 600, "target_scene_count": 18, "words_per_second": 2.35}}
+
+        def generate_text(**kwargs):
+            prompts.append(kwargs["user_prompt"])
+            return responses.pop(0)
+
+        client.generate_text = generate_text
+        result = client.generate_documentary_plan("Sample topic", research_packet=packet)
+
+        self.assertEqual(result["source"], "research_grounded_llm")
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("CORRECTION REQUIRED", prompts[1])
+        self.assertIn("unknown source ID", prompts[1])
+        self.assertIn("not-a-source", prompts[1])
+
+    def test_valid_root_hook_duration_fills_missing_scene_copy_only(self):
+        from src.llm_client import _normalize_evidence_plan
+
+        packet = sample_packet()
+        plan = sample_plan(packet)
+        raw = {
+            "title": plan["title"], "hook": plan["hook"], "hook_duration_seconds": 5,
+            "narrative_arc": ["hook", "context", "mechanism", "evidence", "turning_point", "consequences", "payoff"],
+            "claims": plan["claims"], "scenes": plan["scenes"], "thumbnail_prompt": "Evidence-led visual",
+        }
+        raw["scenes"][0]["hook_duration_seconds"] = None
+        normalized = _normalize_evidence_plan(raw, "Sample topic", 600, packet)
+        self.assertEqual(normalized["scenes"][0]["hook_duration_seconds"], 5)
+
+        scene_only = json.loads(json.dumps(raw))
+        scene_only.pop("hook_duration_seconds")
+        scene_only["scenes"][0]["hook_duration_seconds"] = 5
+        normalized_scene_only = _normalize_evidence_plan(scene_only, "Sample topic", 600, packet)
+        self.assertEqual(normalized_scene_only["hook_duration_seconds"], 5)
+
+        conflicting = json.loads(json.dumps(raw))
+        conflicting["scenes"][0]["hook_duration_seconds"] = 20
+        with self.assertRaisesRegex(RuntimeError, "fields must be numeric and match"):
+            _normalize_evidence_plan(conflicting, "Sample topic", 600, packet)
 
     def test_sentence_srt_is_written_and_duration_checked(self):
         plan = sample_plan()
