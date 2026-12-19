@@ -184,9 +184,9 @@ class EvidenceAndCaptionTests(unittest.TestCase):
         calls.clear()
         with self.assertRaisesRegex(RuntimeError, "no fallback script is allowed"):
             client.generate_documentary_plan("Sample topic", research_packet=packet)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 3)
 
-    def test_evidence_mode_planner_retries_one_invalid_draft_with_validator_feedback(self):
+    def test_evidence_mode_planner_repairs_invalid_drafts_with_validator_feedback(self):
         from src.llm_client import LLMClient
 
         packet = sample_packet()
@@ -198,7 +198,10 @@ class EvidenceAndCaptionTests(unittest.TestCase):
         }
         invalid_raw = json.loads(json.dumps(valid_raw))
         invalid_raw["claims"][0]["source_ids"] = ["SRC-1", "not-a-source"]
-        responses = [json.dumps(invalid_raw), json.dumps(valid_raw)]
+        second_invalid_raw = json.loads(json.dumps(valid_raw))
+        second_invalid_raw["scenes"][1]["claim_ids"] = []
+        second_invalid_raw["scenes"][1]["visual_claim_ids"] = []
+        responses = [json.dumps(invalid_raw), json.dumps(second_invalid_raw), json.dumps(valid_raw)]
         prompts = []
 
         client = object.__new__(LLMClient)
@@ -212,10 +215,15 @@ class EvidenceAndCaptionTests(unittest.TestCase):
         result = client.generate_documentary_plan("Sample topic", research_packet=packet)
 
         self.assertEqual(result["source"], "research_grounded_llm")
-        self.assertEqual(len(prompts), 2)
+        self.assertEqual(len(prompts), 3)
+        self.assertIn('["SRC-1", "SRC-2", "SRC-3"]', prompts[0])
+        self.assertIn('"source_ids"', prompts[0])
+        self.assertIn('"claim_ids"', prompts[0])
+        self.assertIn('"visual_claim_ids"', prompts[0])
         self.assertIn("CORRECTION REQUIRED", prompts[1])
         self.assertIn("unknown source ID", prompts[1])
         self.assertIn("not-a-source", prompts[1])
+        self.assertIn("scene 2 must reference known claim IDs", prompts[2])
 
     def test_valid_root_hook_duration_fills_missing_scene_copy_only(self):
         from src.llm_client import _normalize_evidence_plan
