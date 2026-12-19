@@ -452,6 +452,15 @@ class KeySystem:
             if slot.secret == key:
                 if success:
                     slot.record_success(latency_ms=latency_ms)
+                elif status_code in (400, 404):
+                    # These usually indicate a rejected request or unavailable
+                    # model ID, not a bad credential. Keep the key eligible for
+                    # subsequent models/providers and avoid misleading health reports.
+                    self.logger.info(
+                        "Not penalizing %s key for model/request HTTP %s",
+                        prov,
+                        status_code,
+                    )
                 else:
                     msg = f"HTTP {status_code}" if status_code is not None else "request_failed"
                     is_qa = status_code in (401, 403, 429) if status_code is not None else None
