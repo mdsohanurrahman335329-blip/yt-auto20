@@ -129,7 +129,7 @@ quality_control:
 footage:
   min_width: 1280
   min_height: 720
-  per_source_limit: 2
+  per_source_limit: 6
   timeout_seconds: 12
   prefer_landscape: true
   search_all_sources_first_match: false

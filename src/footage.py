@@ -325,6 +325,7 @@ class FootageFetcher:
         if requests is None or media_type == "video":
             return []
         try:
+            candidate_limit = min(50, max(20, self.per_source_limit * 5))
             r = requests.get(
                 "https://commons.wikimedia.org/w/api.php",
                 params={
@@ -333,7 +334,7 @@ class FootageFetcher:
                     "generator": "search",
                     "gsrnamespace": 6,
                     "gsrsearch": query,
-                    "gsrlimit": self.per_source_limit,
+                    "gsrlimit": candidate_limit,
                     "prop": "imageinfo",
                     "iiprop": "url|size|extmetadata",
                 },
@@ -351,9 +352,10 @@ class FootageFetcher:
                     url = str(info.get("url") or "")
                     w = int(info.get("width") or 0)
                     h = int(info.get("height") or 0)
+                    page_title = str(page.get("title") or "").strip()
                     if self.prefer_landscape and w and h and w < h:
                         continue
-                    if url.lower().endswith((".jpg", ".jpeg", ".png")):
+                    if url.startswith("https://") and page_title and url.lower().endswith((".jpg", ".jpeg", ".png")):
                         extmeta = info.get("extmetadata") or {}
                         def meta_text(key: str) -> str:
                             value = extmeta.get(key) or {}
@@ -362,18 +364,37 @@ class FootageFetcher:
 
                         license_name = meta_text("LicenseShortName")
                         license_url = meta_text("LicenseUrl")
-                        license_blob = f"{license_name} {license_url}".lower()
+                        license_name_normalized = license_name.strip().lower()
+                        license_url_normalized = license_url.strip().lower()
                         family = "unknown"
-                        if "creativecommons.org/publicdomain/zero" in license_blob or "cc0" in license_name.lower():
+                        if (
+                            "creativecommons.org/publicdomain/zero" in license_url_normalized
+                            or re.fullmatch(r"cc0(?:\s+\d+(?:\.\d+)?)?(?:\s+universal)?", license_name_normalized)
+                        ):
                             family = "cc0"
-                        elif "creativecommons.org/licenses/by-sa/" in license_blob or "cc by-sa" in license_name.lower():
+                        elif (
+                            "creativecommons.org/licenses/by-sa/" in license_url_normalized
+                            or re.fullmatch(r"cc\s+by-sa(?:\s+\d+(?:\.\d+)?)?", license_name_normalized)
+                        ):
                             family = "cc_by_sa"
-                        elif "creativecommons.org/licenses/by/" in license_blob or "cc by " in license_name.lower():
+                        elif (
+                            "creativecommons.org/licenses/by/" in license_url_normalized
+                            or re.fullmatch(r"cc\s+by(?:\s+\d+(?:\.\d+)?)?", license_name_normalized)
+                        ):
                             family = "cc_by"
-                        elif "public domain" in license_name.lower() or "creativecommons.org/publicdomain/mark" in license_blob:
+                        elif (
+                            license_name_normalized in {"public domain", "public domain mark"}
+                            or "creativecommons.org/publicdomain/mark" in license_url_normalized
+                        ):
                             family = "public_domain"
-                        page_url = "https://commons.wikimedia.org/wiki/" + quote(str(page.get("title") or "").replace(" ", "_"))
+                        if family not in {"cc0", "public_domain", "cc_by", "cc_by_sa"}:
+                            continue
+                        if not license_url.startswith("https://"):
+                            continue
+                        page_url = "https://commons.wikimedia.org/wiki/" + quote(page_title.replace(" ", "_"))
                         creator = meta_text("Artist") or meta_text("Credit")
+                        if family in {"cc_by", "cc_by_sa"} and not creator:
+                            continue
                         self._remember_asset(
                             "wikimedia", url, page.get("pageid"), page_url, license_name,
                             license_url, family, creator=creator, attribution=meta_text("AttributionRequired"),
@@ -437,10 +458,12 @@ class FootageFetcher:
         """Fetch only media with an allowlisted, recorded license and return its provenance."""
         candidates = self._build_query_candidates(query, fallback_queries=fallback_queries, include_broad=False)
         allowed = {"pexels", "pixabay", "cc0", "public_domain", "cc_by", "cc_by_sa"}
+        source_counts = {source: 0 for source in self.sources}
         for q in candidates:
             for source in self.sources:
                 cache_key = (source, media_type, self.sanitize_query(q).lower())
                 hits = self._search_source(source, q, media_type)
+                source_counts[source] = source_counts.get(source, 0) + len(hits)
                 for url, ext in hits:
                     if url in self.used_urls or url in self._failed_urls:
                         continue
@@ -465,5 +488,10 @@ class FootageFetcher:
                         "media_type": "video" if str(ext).lower() in {".mp4", ".mov", ".webm", ".mkv"} else "image",
                         "search_query": q,
                     })
+                    logger.info("Selected verified %s asset from %s for query '%s'", media_type, source, q)
                     return local_path, metadata
+        logger.warning(
+            "No verified %s asset for query '%s'; candidate counts by source: %s",
+            media_type, query, source_counts,
+        )
         return None
