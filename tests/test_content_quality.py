@@ -555,6 +555,62 @@ class FootageProvenanceTests(unittest.TestCase):
             self.assertIsNone(result)
             download.assert_not_called()
 
+    def test_wikimedia_overfetch_skips_unknown_restricted_and_unattributed_candidates(self):
+        from src.footage import FootageFetcher
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fetcher = FootageFetcher({
+                "project": {"work_dir": temp_dir},
+                "footage": {"sources": ["wikimedia"], "per_source_limit": 2},
+            })
+            accepted_url = "https://upload.wikimedia.org/commons/example-licensed.jpg"
+
+            def page(page_id, title, url, license_name, license_url, artist=""):
+                return {
+                    "pageid": page_id,
+                    "title": title,
+                    "imageinfo": [{
+                        "url": url,
+                        "width": 1600,
+                        "height": 900,
+                        "extmetadata": {
+                            "LicenseShortName": {"value": license_name},
+                            "LicenseUrl": {"value": license_url},
+                            "Artist": {"value": artist},
+                        },
+                    }],
+                }
+
+            response = Mock()
+            response.status_code = 200
+            response.json.return_value = {"query": {"pages": {
+                "1": page(1, "File:unknown.jpg", "https://upload.wikimedia.org/commons/unknown.jpg", "Unknown", "", "Unknown creator"),
+                "2": page(2, "File:noncommercial.jpg", "https://upload.wikimedia.org/commons/noncommercial.jpg", "CC BY-NC 4.0", "https://creativecommons.org/licenses/by-nc/4.0/", "Creator Name"),
+                "3": page(3, "File:noderivatives.jpg", "https://upload.wikimedia.org/commons/noderivatives.jpg", "CC BY-ND 4.0", "https://creativecommons.org/licenses/by-nd/4.0/", "Creator Name"),
+                "4": page(4, "File:unattributed.jpg", "https://upload.wikimedia.org/commons/unattributed.jpg", "CC BY 4.0", "https://creativecommons.org/licenses/by/4.0/"),
+                "5": page(5, "File:licensed.jpg", accepted_url, "CC BY-SA 4.0", "https://creativecommons.org/licenses/by-sa/4.0/", "<a>Creator Name</a>"),
+            }}}
+
+            with patch("src.footage.requests.get", return_value=response) as get:
+                results = fetcher._search_wikimedia("Yellowstone wolf", "image")
+
+        self.assertEqual(results, [(accepted_url, ".jpg")])
+        self.assertEqual(fetcher._asset_metadata[accepted_url]["license_family"], "cc_by_sa")
+        self.assertEqual(fetcher._asset_metadata[accepted_url]["creator"], "Creator Name")
+        self.assertGreaterEqual(get.call_args.kwargs["params"]["gsrlimit"], 20)
+
+    def test_manifest_license_detector_rejects_nc_and_nd_variants(self):
+        from src.content_quality import _license_family
+
+        self.assertEqual(_license_family({
+            "license_name": "CC BY-NC 4.0",
+            "license_url": "https://creativecommons.org/licenses/by-nc/4.0/",
+        }), "unknown")
+        self.assertEqual(_license_family({
+            "license_name": "CC BY-ND 4.0",
+            "license_url": "https://creativecommons.org/licenses/by-nd/4.0/",
+        }), "unknown")
+
 
 class ReserveContentBlockTests(unittest.TestCase):
     @staticmethod
