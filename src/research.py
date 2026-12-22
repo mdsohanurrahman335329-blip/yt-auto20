@@ -1,4 +1,4 @@
-"""Free public scholarly-source discovery for evidence-backed documentary plans."""
+"""Free public source discovery (OpenAlex, Crossref scholarly records + Wikipedia context) for evidence-backed documentary plans."""
 
 from __future__ import annotations
 
@@ -24,6 +24,8 @@ logger = logging.getLogger("yt_auto20.research")
 
 OPENALEX_API = "https://api.openalex.org/works"
 CROSSREF_API = "https://api.crossref.org/works"
+WIKIPEDIA_API = "https://en.wikipedia.org/w/api.php"
+MAX_WIKIPEDIA_SOURCES = 3
 USER_AGENT = "yt-auto20-documentary-research/1.0 (public metadata lookup)"
 _QUERY_STOPWORDS = {
     "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with", "how", "why", "what", "when", "where",
@@ -133,6 +135,7 @@ class ResearchClient:
         self.min_sources = max(2, min(8, int(self.config.get("minimum_sources") or 3)))
         self.min_abstracts = max(1, min(self.min_sources, int(self.config.get("minimum_abstract_sources") or 2)))
         self.max_abstract_chars = max(300, min(1800, int(self.config.get("max_abstract_chars") or 1000)))
+        self.wikipedia_enabled = bool(self.config.get("wikipedia_enabled", True))
         self.session = requests.Session() if requests is not None else None
         if self.session is not None:
             self.session.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
@@ -258,6 +261,57 @@ class ResearchClient:
             )
         return records
 
+    def _wikipedia_records(self, topic: str) -> List[Dict[str, Any]]:
+        """Encyclopedia lead sections: narrative context for the writer, never counted as scholarly abstracts."""
+        data = self._get_json(
+            WIKIPEDIA_API,
+            {
+                "action": "query",
+                "format": "json",
+                "formatversion": 2,
+                "generator": "search",
+                "gsrsearch": topic,
+                "gsrlimit": MAX_WIKIPEDIA_SOURCES + 1,
+                "prop": "extracts|info",
+                "exintro": 1,
+                "explaintext": 1,
+                "exlimit": "max",
+                "exchars": self.max_abstract_chars,
+                "inprop": "url",
+                "redirects": 1,
+            },
+        )
+        query = data.get("query") if isinstance(data.get("query"), dict) else {}
+        pages = query.get("pages") if isinstance(query.get("pages"), list) else []
+        pages = [p for p in pages if isinstance(p, dict)]
+        pages.sort(key=lambda p: int(p.get("index") or 999))
+        records: List[Dict[str, Any]] = []
+        for page in pages:
+            title = _plain_text(page.get("title"))
+            url = str(page.get("fullurl") or "").strip()
+            extract = _plain_text(page.get("extract"))
+            if not title or not url.startswith("https://") or len(extract) < 120:
+                continue
+            records.append(
+                {
+                    "doi": "",
+                    "title": title + " (Wikipedia)",
+                    "url": url,
+                    "year": None,
+                    "authors": [],
+                    "venue": "Wikipedia, the free encyclopedia (CC BY-SA)",
+                    "abstract": extract[: self.max_abstract_chars],
+                    "record_provider": "Wikipedia",
+                    "provider_record_url": url,
+                    "work_type": "encyclopedia-article",
+                    "abstract_type": "encyclopedic_extract",
+                    "source_type": "encyclopedia_article",
+                }
+            )
+            if len(records) >= MAX_WIKIPEDIA_SOURCES:
+                break
+        return records
+
     @staticmethod
     def _merge_records(records: Iterable[Dict[str, Any]], max_sources: int) -> List[Dict[str, Any]]:
         merged: Dict[str, Dict[str, Any]] = {}
@@ -283,17 +337,23 @@ class ResearchClient:
         for item in merged.values():
             item["source_id"] = _source_id(str(item.get("doi") or ""), str(item.get("provider_record_url") or item.get("url") or ""))
             item["record_providers"] = [p for p in item.get("record_providers", []) if p]
-            item["abstract_type"] = (
-                "scholarly_abstract"
-                if len(str(item.get("abstract") or "").strip()) >= 120
-                and any(provider in {"OpenAlex", "Crossref"} for provider in item["record_providers"])
-                else "none"
-            )
-            item["source_type"] = "scholarly_work"
+            has_text = len(str(item.get("abstract") or "").strip()) >= 120
+            if any(provider in {"OpenAlex", "Crossref"} for provider in item["record_providers"]):
+                item["abstract_type"] = "scholarly_abstract" if has_text else "none"
+                item["source_type"] = "scholarly_work"
+            elif item["record_providers"] == ["Wikipedia"]:
+                item["abstract_type"] = "encyclopedic_extract" if has_text else "none"
+                item["source_type"] = "encyclopedia_article"
+            else:
+                item["abstract_type"] = "none"
+                item["source_type"] = "scholarly_work"
             item.pop("record_provider", None)
             output.append(item)
         output.sort(key=lambda x: (bool(x.get("abstract")), int(x.get("year") or 0)), reverse=True)
-        return output[:max_sources]
+        encyclopedic = [x for x in output if x.get("source_type") == "encyclopedia_article"][:MAX_WIKIPEDIA_SOURCES]
+        scholarly = [x for x in output if x.get("source_type") != "encyclopedia_article"]
+        room = max(1, max_sources - len(encyclopedic))
+        return scholarly[:room] + encyclopedic
 
     def build_packet(self, topic: str) -> Dict[str, Any]:
         clean_topic = " ".join(str(topic or "").split()).strip()
@@ -304,7 +364,10 @@ class ResearchClient:
         sources: List[Dict[str, Any]] = []
         abstract_count = 0
         for query in _query_variants(clean_topic):
-            for label, fn in (("OpenAlex", self._openalex_records), ("Crossref", self._crossref_records)):
+            providers_to_query = [("OpenAlex", self._openalex_records), ("Crossref", self._crossref_records)]
+            if self.wikipedia_enabled:
+                providers_to_query.append(("Wikipedia", self._wikipedia_records))
+            for label, fn in providers_to_query:
                 try:
                     records.extend(fn(query))
                 except Exception as exc:
@@ -322,7 +385,7 @@ class ResearchClient:
             "schema_version": 1,
             "topic": clean_topic,
             "generated_at": datetime.now(timezone.utc).isoformat(),
-            "providers": ["OpenAlex", "Crossref"],
+            "providers": ["OpenAlex", "Crossref"] + (["Wikipedia"] if self.wikipedia_enabled else []),
             "sources": sources,
             "source_count": len(sources),
             "usable_abstract_count": abstract_count,

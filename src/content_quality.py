@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import math
 import re
 from pathlib import Path
@@ -287,6 +288,15 @@ def validate_rights_manifest(manifest: Any, plan: Optional[Dict[str, Any]] = Non
     return {"ok": not errors, "errors": errors, "asset_count": len(assets)}
 
 
+def _min_moving_footage_ratio(default: float = 0.4) -> float:
+    """Share of Long scenes that must carry verified moving footage (config documentary.min_moving_footage_ratio)."""
+    try:
+        value = float(os.environ.get("MIN_MOVING_FOOTAGE_RATIO", default))
+    except (TypeError, ValueError):
+        return default
+    return value if 0.0 <= value <= 1.0 else default
+
+
 def validate_moving_footage_coverage(
     plan: Any,
     rights_manifest: Any,
@@ -389,7 +399,9 @@ def validate_content_package(
         "research": research_validation,
         "citations": citation_validation,
         "rights": rights_validation,
-        "moving_footage_coverage": validate_moving_footage_coverage(plan, rights_manifest, profile=profile),
+        "moving_footage_coverage": validate_moving_footage_coverage(
+            plan, rights_manifest, profile=profile, minimum_ratio=_min_moving_footage_ratio()
+        ),
         "subtitles": subtitle_validation,
         "scene_visual_alignment": validate_scene_visual_alignment(plan),
     }

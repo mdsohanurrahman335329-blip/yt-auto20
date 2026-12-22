@@ -743,5 +743,5 @@ class DocumentaryRenderer:
     def _subtitle_filter(self, escaped_filename: str) -> str:
         return (
             f"subtitles=filename='{escaped_filename}':original_size={self.width}x{self.height}:force_style="
-            "'FontName=DejaVu Sans,FontSize=22,Outline=2,Shadow=1,BorderStyle=1,Alignment=2,MarginV=54'"
+            "'FontName=DejaVu Sans,Bold=1,FontSize=34,Outline=3,Shadow=0,BorderStyle=1,Alignment=2,MarginV=60'"
         )

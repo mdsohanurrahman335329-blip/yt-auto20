@@ -41,7 +41,11 @@ def _cc_family(code: str = "", url: str = "") -> str:
     u = str(url or "").strip().lower()
     if c in {"cc0", "zero"} or "creativecommons.org/publicdomain/zero" in u:
         return "cc0"
-    if c in {"pdm", "publicdomain", "public-domain"} or "creativecommons.org/publicdomain/mark" in u:
+    if (
+        c in {"pdm", "publicdomain", "public-domain"}
+        or "creativecommons.org/publicdomain/mark" in u
+        or "creativecommons.org/licenses/publicdomain" in u  # legacy PD dedication used by Internet Archive/Prelinger
+    ):
         return "public_domain"
     if c in {"by-sa", "cc-by-sa"} or "creativecommons.org/licenses/by-sa/" in u:
         return "cc_by_sa"

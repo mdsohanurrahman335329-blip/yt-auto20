@@ -46,6 +46,86 @@ DEFAULT_CATEGORY_MIX: Dict[str, float] = {
 
 BUILTIN_DOCUMENTARY_BANK: List[Dict[str, Any]] = [
     {
+        "topic": "Operation Mincemeat: The Corpse That Helped Deceive the Axis",
+        "angle": "How British planners built a false identity for a dead man to mislead German intelligence about the invasion of Sicily.",
+        "category": "war_and_military_history",
+        "search_demand": 9,
+        "uniqueness": 7,
+        "evidence_depth": 9,
+    },
+    {
+        "topic": "The Ghost Army: The Deception Unit of World War II",
+        "angle": "How a small US unit used inflatable tanks, sound recordings and radio tricks to fool German forces.",
+        "category": "war_and_military_history",
+        "search_demand": 8,
+        "uniqueness": 8,
+        "evidence_depth": 9,
+    },
+    {
+        "topic": "The Zimmermann Telegram and America's Road to World War I",
+        "angle": "How one intercepted and decoded message changed US public opinion.",
+        "category": "war_and_military_history",
+        "search_demand": 8,
+        "uniqueness": 8,
+        "evidence_depth": 9,
+    },
+    {
+        "topic": "The Christmas Truce of 1914: What Actually Happened",
+        "angle": "What letters and diaries from the trenches show about a spontaneous pause in the fighting.",
+        "category": "war_and_military_history",
+        "search_demand": 9,
+        "uniqueness": 7,
+        "evidence_depth": 9,
+    },
+    {
+        "topic": "Vasili Arkhipov and the Submarine That Almost Started a Nuclear War",
+        "angle": "What happened aboard Soviet submarine B-59 during the Cuban Missile Crisis.",
+        "category": "war_and_military_history",
+        "search_demand": 9,
+        "uniqueness": 8,
+        "evidence_depth": 8,
+    },
+    {
+        "topic": "The Navajo Code Talkers of World War II",
+        "angle": "How an unwritten language became a code the Japanese never broke.",
+        "category": "war_and_military_history",
+        "search_demand": 9,
+        "uniqueness": 7,
+        "evidence_depth": 9,
+    },
+    {
+        "topic": "The Battle of the Teutoburg Forest: The Ambush That Stopped Rome",
+        "angle": "How archaeology at Kalkriese changed what we know about the destruction of three Roman legions.",
+        "category": "ancient_history",
+        "search_demand": 8,
+        "uniqueness": 8,
+        "evidence_depth": 9,
+    },
+    {
+        "topic": "The Bronze Age Collapse: Who Were the Sea Peoples?",
+        "angle": "What Egyptian inscriptions and archaeology say about the sudden fall of Mediterranean powers.",
+        "category": "ancient_history",
+        "search_demand": 8,
+        "uniqueness": 8,
+        "evidence_depth": 8,
+    },
+    {
+        "topic": "The Lost Colony of Roanoke: The Settlers Who Vanished",
+        "angle": "What archaeology and colonial records suggest happened to the 1587 colonists.",
+        "category": "unsolved_mysteries",
+        "search_demand": 9,
+        "uniqueness": 7,
+        "evidence_depth": 8,
+    },
+    {
+        "topic": "The Siege of Leningrad: How a City Survived 872 Days",
+        "angle": "How rationing, the Road of Life and civilian effort kept the city alive.",
+        "category": "war_and_military_history",
+        "search_demand": 8,
+        "uniqueness": 7,
+        "evidence_depth": 9,
+    },
+    {
         "topic": "How Deep-Sea Hydrothermal Vents Sustained Early Life",
         "angle": "How extreme mineral-rich ocean vents powered chemical reactions before sunlight mattered.",
         "category": "oceans",
@@ -368,7 +448,16 @@ def _bank_fallback_topic(used: Iterable[Any], allowed: Optional[Sequence[str]] =
         preferred = [entry for entry in pool if entry.get("category") in allowed]
         ordered_pool = preferred + [entry for entry in pool if entry not in preferred]
     else:
-        ordered_pool = pool
+        mix = _safe_cfg().get("category_mix")
+        mix = mix if isinstance(mix, dict) else {}
+
+        def _weight(entry: Dict[str, Any]) -> float:
+            try:
+                return float(mix.get(entry.get("category"), 0.5))
+            except (TypeError, ValueError):
+                return 0.5
+
+        ordered_pool = sorted(pool, key=_weight, reverse=True)  # stable: shuffled order kept within a weight
 
     for entry in ordered_pool:
         if not _topic_is_duplicate(entry["topic"], used_list):
@@ -427,9 +516,10 @@ def choose_topic(allow_builtin_fallback: bool = True) -> Dict[str, Any]:
         prompt = (
             f"You are the research editor for a universal factual documentary channel: {niche}.\n"
             f"Category for this video: {cat}. Pick a specific, well-documented subject within this category.\n"
-            "The channel focuses on space, ancient history, oceans, technology and AI, wildlife, war and military\n"
-            "history, lost places and civilizations, business, natural disasters and unsolved mysteries, aimed at a\n"
-            "US audience. Stay inside the given category and vary the subject from recent videos.\n"
+            "The audience is in the United States. Stay inside the given category and vary the subject from recent videos.\n"
+            "Prefer one specific, well-documented real event, operation, person, expedition or mystery with a clear\n"
+            "human story, a turning point and primary-source or scholarly evidence, rather than a broad survey.\n"
+            "Good topics have a surprising question at their core (what really happened, who decided, why it worked).\n"
             "Propose 8 distinct topic ideas suitable for an original 9-12 minute documentary. For each give:\n"
             "topic, angle (the question the video answers), search_demand (1-10),\n"
             "uniqueness (1-10), evidence_depth (1-10: enough reliable material for a 9-12 minute story).\n"
