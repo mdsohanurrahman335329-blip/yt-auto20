@@ -277,10 +277,26 @@ def _normalize_evidence_plan(raw_obj: Any, topic: str, target_sec: int, research
             "math_points": [x for x in (item.get("math_points") or [])[:5] if isinstance(x, dict) and x.get("source_claim_id")],
             "map_waypoints": [" ".join(str(x).split())[:36] for x in (item.get("map_waypoints") or [])[:4] if str(x).strip()],
         })
+    hook_text = " ".join(str(raw_obj.get("hook") or (scenes[0].get("hook") if scenes else "")).split())
+    if scenes:
+        _tok = lambda text: re.findall(r"[a-z0-9']+", str(text).lower())
+        hook_tokens, opening_tokens = _tok(hook_text), _tok(scenes[0].get("narration"))
+        if not hook_tokens or opening_tokens[: len(hook_tokens)] != hook_tokens:
+            # Deterministic repair: the spoken opening IS the hook, so it is verbatim by construction.
+            derived = ""
+            for sentence in re.split(r"(?<=[.!?])\s+", str(scenes[0].get("narration") or "")):
+                candidate = (derived + " " + sentence).strip()
+                if len(candidate.split()) > 35:
+                    break
+                derived = candidate
+                if derived.endswith("?") or len(derived.split()) >= 10:
+                    break
+            if derived:
+                hook_text = derived
     plan = {
         "title": " ".join(str(raw_obj.get("title") or topic).split())[:120],
         "topic": topic,
-        "hook": " ".join(str(raw_obj.get("hook") or (scenes[0].get("hook") if scenes else "")).split()),
+        "hook": hook_text,
         "hook_duration_seconds": (
             raw_obj.get("hook_duration_seconds")
             if raw_obj.get("hook_duration_seconds") is not None
@@ -317,6 +333,7 @@ class LLMClient:
             llm_cfg.get("providers") if isinstance(llm_cfg.get("providers"), dict) else {}
         )
         self._cooldown_until: Dict[str, float] = {}
+        self._dead_models: set = set()  # models that returned HTTP 404 this run are never retried
 
     @staticmethod
     def _dedup_keys(raw_keys: List[Any]) -> List[str]:
@@ -442,10 +459,12 @@ class LLMClient:
         model_list = models or self._models_for_provider("gemini", DEFAULT_GEMINI_MODELS)
         last_err = "Gemini request failed"
         for model in model_list:
+            if ("gemini", model) in self._dead_models:
+                continue
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
             payload = {
                 "contents": [{"parts": [{"text": f"{system_prompt}\n\n{user_prompt}"}]}],
-                "generationConfig": {"temperature": 0.65, "maxOutputTokens": 8192},
+                "generationConfig": {"temperature": 0.65, "maxOutputTokens": 16384},
             }
             try:
                 resp = self._post_with_pipe_retry(url, payload=payload, timeout=45)
@@ -461,6 +480,8 @@ class LLMClient:
                     if text:
                         return text, 200
             if resp.status_code in (429, 403, 404):
+                if resp.status_code == 404:
+                    self._dead_models.add(("gemini", model))
                 last_err = f"Gemini {model} status {resp.status_code}"
                 continue
             last_err = f"Gemini {model} HTTP {resp.status_code}: {resp.text[:200]}"
@@ -735,7 +756,7 @@ class LLMClient:
                 "causes, quotations, events, or citations. If the evidence is insufficient, say so in the JSON and do not fill gaps. "
                 "Write like a master documentary narrator: human, concrete and vivid, with named people, places and dates, "
                 "short punchy sentences mixed with longer ones, tension and release, and one clear through-line. "
-                "Vary openings, pacing and structure from video to video so nothing feels templated or mass-produced. "
+                "Vary tone, imagery and storytelling choices from video to video, but ALWAYS obey every structural rule exactly. "
                 "Encyclopedic extracts give narrative context only; every claim must still be supported by the cited sources. "
                 "For each scene give a footage_query naming one concrete, period-correct, searchable subject "
                 "(for example '1943 Spanish coast fishing boat', not 'war'), plus 2-3 different fallback_queries."
@@ -780,7 +801,10 @@ class LLMClient:
                 "for at least 40% of scenes when the subject can be shown; use graphics for evidence-backed maps, data, and "
                 "mechanisms rather than making the entire film text cards. Never imply footage, maps, measurements, or reconstruction "
                 "that the visual cannot show. Include later context/mechanism/evidence/turning_point/"
-                "consequences/payoff stages. Return JSON only with keys: title, hook, hook_duration_seconds, narrative_arc, "
+                "consequences/payoff stages. MANDATORY CHECKLIST: (a) the hook must contain a question mark or a curiosity word "
+                "(why, what, how, mystery, hidden, vanished, secret, unknown) and scene 1 narration must START with the exact hook text; "
+                "(b) EVERY scene, including the last three, has non-empty claim_ids and visual_claim_ids that are identical lists; "
+                "(c) every claim cites two different valid source_ids. Return JSON only with keys: title, hook, hook_duration_seconds, narrative_arc, "
                 "claims, scenes, thumbnail_prompt."
             )
             try:
