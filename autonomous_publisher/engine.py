@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
@@ -64,6 +65,7 @@ class AutonomousSuite:
         self.factory = MediaFactory(self.config, self.work_dir, self.brain, self.studio)
         self.publisher = SocialPublisher(self.config, self.state_dir / "publish_queue", llm_client=self.llm)
         self.explicit_topic: Optional[str] = None
+        self._failed_topics: set = set()
 
     def set_explicit_topic(self, topic: Optional[str]) -> None:
         """Force every Long slot of this run to use one operator-chosen topic."""
@@ -85,8 +87,14 @@ class AutonomousSuite:
             }
         if callable(_choose_topic):
             try:
-                picked = _choose_topic(allow_builtin_fallback=True)
-                topic = " ".join(str((picked or {}).get("topic") or "").split()).strip()
+                picked = {}
+                topic = ""
+                for _ in range(4):
+                    picked = _choose_topic(allow_builtin_fallback=True)
+                    topic = " ".join(str((picked or {}).get("topic") or "").split()).strip()
+                    if topic.lower() not in self._failed_topics:
+                        break
+                    topic = ""
                 if topic and not self.brain.is_topic_used(topic):
                     return {
                         "topic": topic,
@@ -151,32 +159,43 @@ class AutonomousSuite:
         safe_long_count = max(0, int(long_count))
         safe_short_count = max(0, int(short_count))
 
+        pipeline_cfg = self.config.get("pipeline") if isinstance(self.config.get("pipeline"), dict) else {}
+        max_attempts = max(1, min(5, int(pipeline_cfg.get("max_topic_attempts") or 3)))
+        time_budget = max(10, int(pipeline_cfg.get("retry_time_budget_minutes") or 75)) * 60
+        run_started = time.monotonic()
+
         for idx in range(1, safe_long_count + 1):
-            pick = self._pick_topic(idx)
-            try:
-                plan = self._plan_for_topic(pick)
-                diag = self.brain.diagnose_and_adapt(plan, metrics=metrics)
-                diagnostics.append(diag)
-                stem = f"long_{stamp}_{idx}"
-                built = self.factory.build_long_video(plan, stem=stem, slot_index=idx)
-                publish_item = self._enrich_asset_for_publish(built, pick, plan)
-                pub = self.publisher.publish_asset(publish_item)
-                if (pub.get("quality_check") or {}).get("ok"):
-                    self.brain.mark_topic_used(pick["topic"])
-                    if callable(_record_video):
-                        try:
-                            _record_video(
-                                topic=pick["topic"],
-                                category=str(pick.get("category") or ""),
-                                video_path=str(built.get("video_path") or ""),
-                                duration_seconds=float(built.get("duration_seconds") or 0.0),
-                            )
-                        except Exception as exc:
-                            logger.warning("Could not record video in topic ledger: %s", exc)
-                long_results.append({**publish_item, "publish": pub, "topic_bundle": pick})
-            except Exception as exc:
-                logger.error("Long slot %d blocked before publication: %s", idx, exc)
-                production_errors.append({"format": "long", "slot": idx, "topic": pick.get("topic"), "status": "blocked_quality", "error": str(exc)})
+            for attempt in range(1, max_attempts + 1):
+                pick = self._pick_topic(idx)
+                try:
+                    plan = self._plan_for_topic(pick)
+                    diag = self.brain.diagnose_and_adapt(plan, metrics=metrics)
+                    diagnostics.append(diag)
+                    stem = f"long_{stamp}_{idx}_a{attempt}"
+                    built = self.factory.build_long_video(plan, stem=stem, slot_index=idx)
+                    publish_item = self._enrich_asset_for_publish(built, pick, plan)
+                    pub = self.publisher.publish_asset(publish_item)
+                    if (pub.get("quality_check") or {}).get("ok"):
+                        self.brain.mark_topic_used(pick["topic"])
+                        if callable(_record_video):
+                            try:
+                                _record_video(
+                                    topic=pick["topic"],
+                                    category=str(pick.get("category") or ""),
+                                    video_path=str(built.get("video_path") or ""),
+                                    duration_seconds=float(built.get("duration_seconds") or 0.0),
+                                )
+                            except Exception as exc:
+                                logger.warning("Could not record video in topic ledger: %s", exc)
+                    long_results.append({**publish_item, "publish": pub, "topic_bundle": pick})
+                    break
+                except Exception as exc:
+                    logger.error("Long slot %d attempt %d/%d blocked before publication: %s", idx, attempt, max_attempts, exc)
+                    production_errors.append({"format": "long", "slot": idx, "attempt": attempt, "topic": pick.get("topic"), "status": "blocked_quality", "error": str(exc)})
+                    self._failed_topics.add(str(pick.get("topic") or "").strip().lower())
+                    if time.monotonic() - run_started > time_budget:
+                        logger.warning("Retry time budget used up; not trying another topic in this run")
+                        break
 
         anchor_entry = long_results[0] if long_results else None
         for s_idx in range(1, safe_short_count + 1):
