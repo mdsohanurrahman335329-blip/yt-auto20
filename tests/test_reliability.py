@@ -71,3 +71,20 @@ class DeadModelTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PlanCheckpointTests(unittest.TestCase):
+    def test_checkpoint_loader_rejects_missing_expired_and_corrupt_files(self):
+        import json, os, tempfile, time
+        from pathlib import Path
+        from autonomous_publisher.engine import AutonomousSuite
+
+        path = Path(tempfile.mkdtemp()) / "plan.json"
+        self.assertIsNone(AutonomousSuite._load_cached_plan(path))
+        path.write_text(json.dumps({"scenes": [{"a": 1}], "research_packet": {"sources": []}}))
+        self.assertIsNotNone(AutonomousSuite._load_cached_plan(path))
+        old = time.time() - 4 * 24 * 3600
+        os.utime(path, (old, old))
+        self.assertIsNone(AutonomousSuite._load_cached_plan(path))
+        path.write_text("{broken")
+        self.assertIsNone(AutonomousSuite._load_cached_plan(path))
