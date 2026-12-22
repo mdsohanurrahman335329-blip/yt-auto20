@@ -39,7 +39,7 @@ pipeline:
   # One pipeline per run: the autonomous suite (long + short + SEO + publish queue).
   # The legacy "primary episode" rendered the same kind of video a second time.
   primary_episode_enabled: false
-  max_topic_attempts: 3          # if a topic fails (script/footage/quality), try a different one
+  max_topic_attempts: 5          # if a topic fails (script/footage/quality), try a different one
   retry_time_budget_minutes: 75  # stop retrying after this much run time
 
 channel:
