@@ -109,6 +109,11 @@ class MediaFactory:
         self.crf = int(r_cfg.get("crf") or 21)
         self.preset = str(r_cfg.get("preset") or "medium")
         self.cinematic_grade_enabled = bool(r_cfg.get("cinematic_grade_enabled", True))
+        f_cfg = self.config.get("footage") if isinstance(self.config.get("footage"), dict) else {}
+        try:
+            self.target_cut_seconds = max(3.0, min(15.0, float(f_cfg.get("target_cut_seconds") or 6.0)))
+        except (TypeError, ValueError):
+            self.target_cut_seconds = 6.0
         self.asset_records: List[Dict[str, Any]] = []
         self.voice_records: List[Dict[str, Any]] = []
         self._last_voice_meta: Dict[str, Any] = {}
@@ -156,6 +161,44 @@ class MediaFactory:
         logger.error("Narration synthesis failed; refusing to substitute silent audio")
         return None, max(4.0, fallback_sec)
 
+    def _plan_cuts(self, narration: str, scene_dur: float) -> List[Tuple[str, float]]:
+        """Split one scene into short visual cuts (~target_cut_seconds) aligned to the spoken text.
+
+        Returns [(text_of_cut, seconds)] whose seconds add up exactly to scene_dur.
+        """
+        text = " ".join(str(narration or "").split())
+        scene_dur = max(1.0, float(scene_dur))
+        n = max(1, int(round(scene_dur / self.target_cut_seconds)))
+        n = min(n, max(1, int(scene_dur // 2.5)))
+        units = [u.strip() for u in re.split(r"(?<=[.!?])\s+", text) if u.strip()] or [text]
+        if len(units) < n:
+            finer: List[str] = []
+            for unit in units:
+                parts = [p.strip() for p in re.split(r"(?<=[,;:])\s+", unit) if p.strip()]
+                finer.extend(parts or [unit])
+            units = finer
+        n = max(1, min(n, len(units)))
+        if n == 1:
+            return [(text, scene_dur)]
+        words = [max(1, len(u.split())) for u in units]
+        total_words = float(sum(words))
+        groups: List[List[int]] = [[] for _ in range(n)]
+        cumulative = 0.0
+        for index, count in enumerate(words):
+            midpoint = (cumulative + count / 2.0) / total_words
+            slot = min(n - 1, int(midpoint * n))
+            groups[slot].append(index)
+            cumulative += count
+        groups = [g for g in groups if g]
+        out: List[Tuple[str, float]] = []
+        used = 0.0
+        for gi, group in enumerate(groups):
+            share = sum(words[i] for i in group) / total_words
+            dur = scene_dur - used if gi == len(groups) - 1 else round(scene_dur * share, 3)
+            used += dur
+            out.append((" ".join(units[i] for i in group), max(1.0, dur)))
+        return out
+
     def _fetch_scene_media(self, scene: Dict[str, Any], idx: int) -> Optional[str]:
         if self.footage is None:
             return None
@@ -202,7 +245,7 @@ class MediaFactory:
 
         fixes = self.brain.state.get("active_fixes") or {}
         cap_max = int(fixes.get("caption_max_chars") or 72)
-        cap_txt = _escape_caption(scene.get("on_screen_text") or scene.get("narration") or "", max_chars=cap_max)
+        cap_txt = _escape_caption(scene.get("on_screen_text") or "", max_chars=min(cap_max, 48))
 
         src_path = media_path
         if not src_path or not os.path.exists(src_path):
@@ -238,11 +281,20 @@ class MediaFactory:
         else:
             frames = max(1, int(round(duration * self.fps)))
             if width > height:
+                variant = int(scene.get("_cut_variant") or 0) % 4
+                step = 0.14 / max(1, frames)  # reach the same final zoom whatever the clip length
+                if variant == 0:    # slow push-in
+                    zx = f"z='min(1+on*{step:.6f},1.14)':x='(iw-iw/zoom)*(0.5+0.3*sin(on/45))':y='(ih-ih/zoom)/2'"
+                elif variant == 1:  # pull-out
+                    zx = f"z='max(1.14-on*{step:.6f},1.0)':x='(iw-iw/zoom)/2':y='(ih-ih/zoom)*0.35'"
+                elif variant == 2:  # pan right
+                    zx = f"z='1.10':x='(iw-iw/zoom)*on/{frames}':y='(ih-ih/zoom)/2'"
+                else:               # pan left
+                    zx = f"z='1.10':x='(iw-iw/zoom)*(1-on/{frames})':y='(ih-ih/zoom)/2'"
                 vf = (
                     f"scale={int(width*1.25)}:{int(height*1.25)}:force_original_aspect_ratio=increase,"
                     f"crop={int(width*1.25)}:{int(height*1.25)},"
-                    f"zoompan=z='min(zoom+0.0007,1.14)':x='(iw-iw/zoom)*(0.5+0.3*sin(on/45))':y='(ih-ih/zoom)/2':"
-                    f"d={frames}:s={width}x{height}:fps={self.fps},format=yuv420p"
+                    f"zoompan={zx}:d={frames}:s={width}x{height}:fps={self.fps},format=yuv420p"
                 )
             else:
                 vf = (
@@ -256,11 +308,17 @@ class MediaFactory:
             vf += ",eq=contrast=1.04:saturation=1.05:brightness=0.0,colorbalance=rs=0.01:bs=-0.01:rm=0.005:bm=-0.005"
 
         if cap_txt:
-            y_cap = "h-190" if height > width else "h-92"
-            vf += (
-                f",drawtext=text='{cap_txt}':fontcolor=white:fontsize={32 if height > width else 28}:"
-                f"box=1:boxcolor=black@0.6:boxborderw=10:x=(w-text_w)/2:y={y_cap}"
-            )
+            if height > width:
+                vf += (
+                    f",drawtext=text='{cap_txt}':fontcolor=white:fontsize=32:"
+                    f"box=1:boxcolor=black@0.6:boxborderw=10:x=(w-text_w)/2:y=h-190"
+                )
+            else:
+                # lower-third style label at the top-left so it never collides with burned subtitles
+                vf += (
+                    f",drawtext=text='{cap_txt}':fontcolor=white:fontsize=40:"
+                    f"box=1:boxcolor=black@0.55:boxborderw=14:x=64:y=64"
+                )
 
         cmd.extend(["-vf", vf, "-t", f"{duration:.2f}"])
         if audio_path and os.path.exists(audio_path):
@@ -440,44 +498,58 @@ class MediaFactory:
             scene_cues.append(list(self._last_voice_meta.get("cues") or []))
             scene_start = total_sec
 
-            if scene_dur > 24.0:
-                half = scene_dur / 2.0
-                sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", narr) if s.strip()]
-                mid = max(1, len(sentences) // 2)
-                parts = [
-                    (" ".join(sentences[:mid]) or narr, half, "a"),
-                    (" ".join(sentences[mid:]) or narr, scene_dur - half, "b"),
-                ]
-                sub_clips: List[str] = []
-                for p_text, p_dur, suffix in parts:
-                    sub_sc = dict(sc)
-                    sub_sc["on_screen_text"] = p_text[:72]
-                    if suffix == "b" and sc.get("fallback_queries"):
-                        sub_sc["footage_query"] = sc["fallback_queries"][0]
-                    media = self._fetch_scene_media(sub_sc, idx * 10 + (1 if suffix == "b" else 0))
-                    sub_clip = self.stage_dir / f"{stem}_c_{idx:03d}_{suffix}.mp4"
-                    if self._render_clip_with_motion(media, sub_sc, None, p_dur, sub_clip, 1920, 1080):
-                        sub_clips.append(str(sub_clip))
-                if len(sub_clips) != 2:
-                    raise RuntimeError(f"Long scene {idx} did not render both visual segments")
-                silent_scene = self.stage_dir / f"{stem}_sc_{idx:03d}_silent.mp4"
-                if not self._concat_clips(sub_clips, silent_scene, copy_stream=True):
-                    raise RuntimeError(f"Long scene {idx} visual segments could not be joined")
-                voiced_scene = self.stage_dir / f"{stem}_sc_{idx:03d}.mp4"
-                if not self._mux_audio(silent_scene, aud, voiced_scene, scene_dur):
-                    raise RuntimeError(f"Long scene {idx} narration could not be muxed")
-                clips.append(str(voiced_scene))
-                total_sec += scene_dur
-                scene_durations.append(scene_dur)
-            else:
-                media = self._fetch_scene_media(sc, idx)
-                clip_out = self.stage_dir / f"{stem}_c_{idx:03d}.mp4"
-                if self._render_clip_with_motion(media, sc, aud, scene_dur, clip_out, 1920, 1080):
-                    clips.append(str(clip_out))
-                    total_sec += scene_dur
-                    scene_durations.append(scene_dur)
-                else:
-                    raise RuntimeError(f"Long scene {idx} failed to render")
+            scene_mode = str(sc.get("visual_mode") or "").lower()
+            cuts = [(narr, scene_dur)] if scene_mode == "graphic" else self._plan_cuts(narr, scene_dur)
+            base_queries = [str(sc.get("footage_query") or "").strip()] + [
+                str(q).strip() for q in (sc.get("fallback_queries") or []) if str(q).strip()
+            ]
+            base_queries = [q for q in base_queries if q] or ["historical archive photograph"]
+            cut_clips: List[str] = []
+            last_media: Optional[str] = None
+            for ci, (cut_text, cut_dur) in enumerate(cuts):
+                is_last = ci == len(cuts) - 1
+                render_dur = cut_dur + (0.25 if is_last else 0.0)  # keep video >= audio so -shortest never clips narration
+                cut_sc = dict(sc)
+                cut_sc["footage_query"] = base_queries[ci % len(base_queries)]
+                cut_sc["fallback_queries"] = [q for q in base_queries if q != cut_sc["footage_query"]]
+                cut_sc["on_screen_text"] = str(sc.get("on_screen_text") or "")[:60] if ci == 0 else ""
+                cut_sc["_cut_variant"] = (idx + ci) % 4
+                media = self._fetch_scene_media(cut_sc, idx * 100 + ci)
+                if not media and last_media:
+                    media = last_media  # reuse an already-licensed asset with a different camera move
+                if not media and ci == 0 and scene_mode in {"broll", "stock", "archive"}:
+                    logger.warning(
+                        "Scene %d: no licensed footage found; switching this scene to an evidence graphic instead of aborting",
+                        idx,
+                    )
+                    sc["visual_mode"] = "graphic"
+                    cut_sc["visual_mode"] = "graphic"
+                    scene_mode = "graphic"
+                    cuts = [(narr, scene_dur)]
+                    render_dur = scene_dur + 0.25
+                    cut_sc["on_screen_text"] = str(sc.get("on_screen_text") or "")[:60]
+                if media:
+                    last_media = media
+                cut_clip = self.stage_dir / f"{stem}_c_{idx:03d}_{ci:02d}.mp4"
+                ok = self._render_clip_with_motion(media, cut_sc, None, render_dur, cut_clip, 1920, 1080)
+                if not ok and last_media and media != last_media:
+                    ok = self._render_clip_with_motion(last_media, cut_sc, None, render_dur, cut_clip, 1920, 1080)
+                if not ok:
+                    raise RuntimeError(f"Long scene {idx} cut {ci + 1}/{len(cuts)} failed to render")
+                cut_clips.append(str(cut_clip))
+                if scene_mode == "graphic":
+                    break
+            silent_scene = self.stage_dir / f"{stem}_sc_{idx:03d}_silent.mp4"
+            if len(cut_clips) == 1:
+                shutil.copy2(cut_clips[0], silent_scene)
+            elif not self._concat_clips(cut_clips, silent_scene, copy_stream=True):
+                raise RuntimeError(f"Long scene {idx} visual cuts could not be joined")
+            voiced_scene = self.stage_dir / f"{stem}_sc_{idx:03d}.mp4"
+            if not self._mux_audio(silent_scene, aud, voiced_scene, scene_dur):
+                raise RuntimeError(f"Long scene {idx} narration could not be muxed")
+            clips.append(str(voiced_scene))
+            total_sec += scene_dur
+            scene_durations.append(scene_dur)
             timeline.append({
                 "scene_number": str(sc.get("scene_number") or idx),
                 "stage": str(sc.get("stage") or ""),

@@ -32,6 +32,12 @@ def _is_transient_pipe_err(exc: BaseException) -> bool:
     return any(tok in msg for tok in ("broken pipe", "errno 32", "connection reset", "connection aborted", "timed out", "timeout"))
 
 
+def _youtube_privacy() -> str:
+    """Safe default: uploads stay private until the operator sets YOUTUBE_PRIVACY_STATUS=public (or unlisted)."""
+    value = os.environ.get("YOUTUBE_PRIVACY_STATUS", "private").strip().lower()
+    return value if value in {"private", "unlisted", "public"} else "private"
+
+
 class SocialPublisher:
     """Publishes or queues Long & Short videos + platform SEO + thumbnails for YouTube and Facebook Page."""
 
@@ -306,7 +312,7 @@ class SocialPublisher:
                     "tags": (tags or [])[:25],
                     "categoryId": "27",
                 },
-                "status": {"privacyStatus": "public", "selfDeclaredMadeForKids": False},
+                "status": {"privacyStatus": _youtube_privacy(), "selfDeclaredMadeForKids": False},
             }
 
             def _send_yt() -> Any:

@@ -19,6 +19,16 @@ try:
 except Exception:
     LLMClient = None  # type: ignore
 
+try:
+    from src.topic import choose_topic as _choose_topic
+except Exception:  # pragma: no cover - topic selector is optional
+    _choose_topic = None  # type: ignore
+
+try:
+    from src.common import record_video as _record_video
+except Exception:  # pragma: no cover
+    _record_video = None  # type: ignore
+
 logger = logging.getLogger("yt_auto20.autonomous_suite")
 
 
@@ -53,6 +63,44 @@ class AutonomousSuite:
         self.studio = MetadataAndThumbnailStudio(config=self.config, llm_client=self.llm)
         self.factory = MediaFactory(self.config, self.work_dir, self.brain, self.studio)
         self.publisher = SocialPublisher(self.config, self.state_dir / "publish_queue", llm_client=self.llm)
+        self.explicit_topic: Optional[str] = None
+
+    def set_explicit_topic(self, topic: Optional[str]) -> None:
+        """Force every Long slot of this run to use one operator-chosen topic."""
+        clean = " ".join(str(topic or "").split()).strip()
+        self.explicit_topic = clean or None
+
+    def _pick_topic(self, slot_index: int) -> Dict[str, Any]:
+        """Operator topic > niche-aware topic selector (history/war mix) > retention-brain archetypes."""
+        if self.explicit_topic:
+            topic = self.explicit_topic
+            return {
+                "topic": topic,
+                "title": topic[:95],
+                "hook_style": "high_tension",
+                "visual_style": "parallax_25d",
+                "footage_query": topic,
+                "archetype": "explicit_topic",
+                "category": "operator",
+            }
+        if callable(_choose_topic):
+            try:
+                picked = _choose_topic(allow_builtin_fallback=True)
+                topic = " ".join(str((picked or {}).get("topic") or "").split()).strip()
+                if topic and not self.brain.is_topic_used(topic):
+                    return {
+                        "topic": topic,
+                        "title": topic[:95],
+                        "angle": str((picked or {}).get("angle") or ""),
+                        "category": str((picked or {}).get("category") or ""),
+                        "hook_style": "high_tension",
+                        "visual_style": "parallax_25d",
+                        "footage_query": topic,
+                        "archetype": "topic_selector",
+                    }
+            except Exception as exc:
+                logger.warning("Topic selector failed, using retention-brain fallback: %s", exc)
+        return self.brain.pick_highest_retention_topic(seed_index=slot_index * 3)
 
     def _plan_for_topic(self, topic_bundle: Dict[str, Any]) -> Dict[str, Any]:
         topic = str(topic_bundle.get("topic") or "Documentary Breakdown")
@@ -104,7 +152,7 @@ class AutonomousSuite:
         safe_short_count = max(0, int(short_count))
 
         for idx in range(1, safe_long_count + 1):
-            pick = self.brain.pick_highest_retention_topic(seed_index=idx * 3)
+            pick = self._pick_topic(idx)
             try:
                 plan = self._plan_for_topic(pick)
                 diag = self.brain.diagnose_and_adapt(plan, metrics=metrics)
@@ -115,6 +163,16 @@ class AutonomousSuite:
                 pub = self.publisher.publish_asset(publish_item)
                 if (pub.get("quality_check") or {}).get("ok"):
                     self.brain.mark_topic_used(pick["topic"])
+                    if callable(_record_video):
+                        try:
+                            _record_video(
+                                topic=pick["topic"],
+                                category=str(pick.get("category") or ""),
+                                video_path=str(built.get("video_path") or ""),
+                                duration_seconds=float(built.get("duration_seconds") or 0.0),
+                            )
+                        except Exception as exc:
+                            logger.warning("Could not record video in topic ledger: %s", exc)
                 long_results.append({**publish_item, "publish": pub, "topic_bundle": pick})
             except Exception as exc:
                 logger.error("Long slot %d blocked before publication: %s", idx, exc)
