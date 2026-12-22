@@ -186,17 +186,8 @@ def _run_autonomous_daily_suite(
     except TypeError:
         suite = AutonomousSuite(config=config, key_manager=key_system)
 
-    if explicit_topic and explicit_topic.strip() and hasattr(suite, "brain"):
-        clean_t = explicit_topic.strip()
-        suite.brain.pick_highest_retention_topic = lambda seed_index=0, ct=clean_t: {  # type: ignore[method-assign]
-            "topic": ct,
-            "title": ct[:95],
-            "hook": f"Look closely at what happens inside {ct}—and why most people miss the turning point.",
-            "visual_style": "board_sketch",
-            "footage_query": "science engineering documentary",
-            "archetype": "explicit_topic",
-            "predicted_retention_score": 92.0,
-        }
+    if explicit_topic and explicit_topic.strip():
+        suite.set_explicit_topic(explicit_topic)
 
     daily_summary = suite.run_daily_schedule(
         long_count=long_count,
@@ -272,6 +263,9 @@ def _run_autonomous_daily_suite(
 
 def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") -> Dict[str, Any]:
     config = load_config(config_path)
+    _ratio = (config.get("documentary") or {}).get("min_moving_footage_ratio")
+    if _ratio is not None:
+        os.environ["MIN_MOVING_FOOTAGE_RATIO"] = str(_ratio)
     work_dir = str(config.get("project", {}).get("work_dir", "/tmp/docu_work"))
     drive = DriveManager(config)
     drive.ensure_workspace()
@@ -286,37 +280,14 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
     renderer = DocumentaryRenderer(config, footage=footage)
     reserve = ReserveManager(config, drive=drive)
 
-    chosen_topic = _select_topic(config, drive, topic)
+    primary_enabled = bool((config.get("pipeline") or {}).get("primary_episode_enabled", True))
+    chosen_topic = _select_topic(config, drive, topic) if primary_enabled else str(topic or "").strip()
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     stem = f"docu_{stamp}"
 
     logger.info("Starting production run for topic: '%s'", chosen_topic)
     logger.info("API Key summary: %s", key_system.summary())
 
-    def _build_single_episode(ep_topic: str, ep_stem: str) -> Optional[Dict[str, Any]]:
-        research_packet = ResearchClient(config).build_packet(ep_topic)
-        plan = llm.generate_documentary_plan(ep_topic, research_packet=research_packet)
-        built = renderer.render_documentary(plan, output_stem=ep_stem)
-        video_path = str((built or {}).get("video_path") or "")
-        qc = validate_video(video_path, profile="long", config=config)
-        if not qc.get("ok"):
-            raise RuntimeError("Primary render failed quality checks: " + "; ".join(qc.get("errors") or []))
-        content_qc = built.get("content_qc") if isinstance(built, dict) else None
-        if not isinstance(content_qc, dict) or not content_qc.get("ok"):
-            raise RuntimeError("Primary render has no passing evidence/rights/subtitle package QC")
-        built["plan"] = plan
-        return built
-
-    live_built: Optional[Dict[str, str]] = None
-    live_failed = False
-
-    try:
-        live_built = _build_single_episode(chosen_topic, stem)
-    except Exception as exc:
-        live_failed = True
-        logger.error("Live generation failed for '%s': %s", chosen_topic, exc)
-
-    now_iso = datetime.now(timezone.utc).isoformat()
     result_summary: Dict[str, Any] = {
         "topic": chosen_topic,
         "deleted_expired_outputs": deleted_files,
@@ -324,91 +295,118 @@ def run_pipeline(topic: Optional[str] = None, config_path: str = "config.yaml") 
         "reserve_refilled_count": 0,
     }
 
-    if live_built and Path(live_built["video_path"]).exists():
-        out_vid_name = f"{stem}.mp4"
-        out_thumb_name = f"{stem}.png"
+    if not primary_enabled:
+        logger.info("Primary episode disabled by config; running the autonomous suite only.")
+    if primary_enabled:
+        now_iso = datetime.now(timezone.utc).isoformat()
+        def _build_single_episode(ep_topic: str, ep_stem: str) -> Optional[Dict[str, Any]]:
+            research_packet = ResearchClient(config).build_packet(ep_topic)
+            plan = llm.generate_documentary_plan(ep_topic, research_packet=research_packet)
+            built = renderer.render_documentary(plan, output_stem=ep_stem)
+            video_path = str((built or {}).get("video_path") or "")
+            qc = validate_video(video_path, profile="long", config=config)
+            if not qc.get("ok"):
+                raise RuntimeError("Primary render failed quality checks: " + "; ".join(qc.get("errors") or []))
+            content_qc = built.get("content_qc") if isinstance(built, dict) else None
+            if not isinstance(content_qc, dict) or not content_qc.get("ok"):
+                raise RuntimeError("Primary render has no passing evidence/rights/subtitle package QC")
+            built["plan"] = plan
+            return built
 
-        drive.upload_file(
-            local_path=live_built["video_path"],
-            folder_key="outputs",
-            remote_name=out_vid_name,
-            mime_type="video/mp4",
-            app_properties={"deployed_at": now_iso, "from_reserve": "false"},
-            overwrite=False,
-        )
-        if live_built.get("thumbnail_path") and Path(live_built["thumbnail_path"]).exists():
+        live_built: Optional[Dict[str, str]] = None
+        live_failed = False
+
+        try:
+            live_built = _build_single_episode(chosen_topic, stem)
+        except Exception as exc:
+            live_failed = True
+            logger.error("Live generation failed for '%s': %s", chosen_topic, exc)
+
+        if live_built and Path(live_built["video_path"]).exists():
+            out_vid_name = f"{stem}.mp4"
+            out_thumb_name = f"{stem}.png"
+
             drive.upload_file(
-                local_path=live_built["thumbnail_path"],
+                local_path=live_built["video_path"],
                 folder_key="outputs",
-                remote_name=out_thumb_name,
-                mime_type="image/png",
+                remote_name=out_vid_name,
+                mime_type="video/mp4",
                 app_properties={"deployed_at": now_iso, "from_reserve": "false"},
                 overwrite=False,
             )
-
-        for artifact_field, mime_type in (
-            ("research_packet_path", "application/json"),
-            ("rights_manifest_path", "application/json"),
-            ("subtitle_path", "text/plain"),
-            ("voice_manifest_path", "application/json"),
-            ("timeline_path", "application/json"),
-        ):
-            artifact_path = str(live_built.get(artifact_field) or "")
-            if artifact_path and Path(artifact_path).is_file():
+            if live_built.get("thumbnail_path") and Path(live_built["thumbnail_path"]).exists():
                 drive.upload_file(
-                    local_path=artifact_path,
+                    local_path=live_built["thumbnail_path"],
                     folder_key="outputs",
-                    remote_name=Path(artifact_path).name,
-                    mime_type=mime_type,
-                    app_properties={"deployed_at": now_iso, "from_reserve": "false", "artifact_type": artifact_field},
+                    remote_name=out_thumb_name,
+                    mime_type="image/png",
+                    app_properties={"deployed_at": now_iso, "from_reserve": "false"},
                     overwrite=False,
                 )
 
-        _record_history(
-            drive,
-            topic=chosen_topic,
-            status="completed",
-            details={
-                "output_video": out_vid_name,
-                "output_thumbnail": out_thumb_name,
-                "content_qc": live_built.get("content_qc"),
-            },
-        )
-        result_summary["output_video"] = out_vid_name
-        result_summary["output_thumbnail"] = out_thumb_name
-    else:
-        if reserve.enabled and (
-            (live_failed and (reserve.fallback_on_quota_error or reserve.fallback_on_render_error))
-            or live_built is None
-        ):
-            deployed = reserve.deploy_from_reserve(work_dir)
-            if deployed:
-                result_summary["deployed_from_reserve"] = True
-                result_summary["reserve_item_id"] = deployed.get("id")
-                _record_history(
-                    drive,
-                    topic=chosen_topic,
-                    status="fallback_reserve",
-                    details={"reserve_id": deployed.get("id")},
-                )
-            else:
-                _record_history(
-                    drive,
-                    topic=chosen_topic,
-                    status="failed",
-                    details={"reason": "live_failed_and_reserve_empty"},
-                )
+            for artifact_field, mime_type in (
+                ("research_packet_path", "application/json"),
+                ("rights_manifest_path", "application/json"),
+                ("subtitle_path", "text/plain"),
+                ("voice_manifest_path", "application/json"),
+                ("timeline_path", "application/json"),
+            ):
+                artifact_path = str(live_built.get(artifact_field) or "")
+                if artifact_path and Path(artifact_path).is_file():
+                    drive.upload_file(
+                        local_path=artifact_path,
+                        folder_key="outputs",
+                        remote_name=Path(artifact_path).name,
+                        mime_type=mime_type,
+                        app_properties={"deployed_at": now_iso, "from_reserve": "false", "artifact_type": artifact_field},
+                        overwrite=False,
+                    )
 
-    def _reserve_generator() -> Optional[Dict[str, Any]]:
-        res_stem = f"reserve_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
-        res_topic = _select_topic(config, drive, None, extra_used=[chosen_topic])
-        return _build_single_episode(res_topic, res_stem)
+            _record_history(
+                drive,
+                topic=chosen_topic,
+                status="completed",
+                details={
+                    "output_video": out_vid_name,
+                    "output_thumbnail": out_thumb_name,
+                    "content_qc": live_built.get("content_qc"),
+                },
+            )
+            result_summary["output_video"] = out_vid_name
+            result_summary["output_thumbnail"] = out_thumb_name
+        else:
+            if reserve.enabled and (
+                (live_failed and (reserve.fallback_on_quota_error or reserve.fallback_on_render_error))
+                or live_built is None
+            ):
+                deployed = reserve.deploy_from_reserve(work_dir)
+                if deployed:
+                    result_summary["deployed_from_reserve"] = True
+                    result_summary["reserve_item_id"] = deployed.get("id")
+                    _record_history(
+                        drive,
+                        topic=chosen_topic,
+                        status="fallback_reserve",
+                        details={"reserve_id": deployed.get("id")},
+                    )
+                else:
+                    _record_history(
+                        drive,
+                        topic=chosen_topic,
+                        status="failed",
+                        details={"reason": "live_failed_and_reserve_empty"},
+                    )
 
-    try:
-        refilled = reserve.refill_if_needed(_reserve_generator)
-        result_summary["reserve_refilled_count"] = refilled
-    except Exception as exc:
-        logger.warning("Reserve refill skipped due to error: %s", exc)
+        def _reserve_generator() -> Optional[Dict[str, Any]]:
+            res_stem = f"reserve_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}"
+            res_topic = _select_topic(config, drive, None, extra_used=[chosen_topic])
+            return _build_single_episode(res_topic, res_stem)
+
+        try:
+            refilled = reserve.refill_if_needed(_reserve_generator)
+            result_summary["reserve_refilled_count"] = refilled
+        except Exception as exc:
+            logger.warning("Reserve refill skipped due to error: %s", exc)
 
     try:
         suite_summary = _run_autonomous_daily_suite(

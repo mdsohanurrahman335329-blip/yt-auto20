@@ -20,14 +20,14 @@ google_drive:
 
 retention:
   enabled: true
-  retention_days: 3
+  retention_days: 7
   target_types:
     - "video"
     - "thumbnail"
   dry_run: false
 
 reserve_buffer:
-  enabled: true
+  enabled: false
   target_count: 3
   min_count: 1
   refill_per_run: 1
@@ -35,7 +35,30 @@ reserve_buffer:
   fallback_on_render_error: true
   start_retention_on_deploy_to_outputs: true
 
+pipeline:
+  # One pipeline per run: the autonomous suite (long + short + SEO + publish queue).
+  # The legacy "primary episode" rendered the same kind of video a second time.
+  primary_episode_enabled: false
+
+channel:
+  niche: "History, war and untold stories: real events, real people, explained like a documentary"
+
+category_mix:
+  war_and_military_history: 1.6
+  ancient_history: 1.2
+  lost_places_and_civilizations: 1.1
+  unsolved_mysteries: 1.1
+  natural_disasters: 0.8
+  business: 0.5
+  technology_and_ai: 0.4
+  space: 0.3
+  oceans: 0.5
+  wildlife: 0.2
+
 documentary:
+  # History/war has far less stock *video* than science topics; archival stills with camera moves are normal in
+  # documentaries, so the moving-footage requirement is relaxed from 40% to 25% of scenes.
+  min_moving_footage_ratio: 0.25
   min_duration_seconds: 480
   target_duration_seconds: 600
   max_duration_seconds: 720
@@ -44,7 +67,8 @@ documentary:
 
 research:
   timeout_seconds: 20
-  max_sources: 8
+  wikipedia_enabled: true
+  max_sources: 10
   minimum_sources: 3
   minimum_abstract_sources: 2
   max_abstract_chars: 1000
@@ -107,8 +131,8 @@ render:
   fps: 30
   video_codec: "libx264"
   audio_codec: "aac"
-  crf: 21
-  preset: "medium"
+  crf: 20
+  preset: "veryfast"
   max_scene_duration_seconds: 60
   timeout_seconds: 90
   retries_per_step: 2
@@ -127,6 +151,7 @@ quality_control:
     freeze_noise_db: "-50dB"
 
 footage:
+  target_cut_seconds: 6.0
   min_width: 1280
   min_height: 720
   per_source_limit: 2
