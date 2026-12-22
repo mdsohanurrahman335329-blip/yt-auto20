@@ -47,6 +47,14 @@ jobs:
           restore-keys: |
             yt-auto20-media-${{ runner.os }}-
 
+      - name: Restore pipeline state (topic ledger, retention memory, publish index)
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/docu_work/state
+          key: yt-auto20-state-${{ github.run_id }}
+          restore-keys: |
+            yt-auto20-state-
+
       - name: Install system dependencies (ffmpeg, ffprobe & fonts)
         run: |
           sudo apt-get update -y
@@ -73,7 +81,13 @@ jobs:
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
           FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
           FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+          # Publishing stays OFF. To enable later, change this one line to "true" (a test guards the default).
           ENABLE_PUBLIC_PUBLISHING: "false"
+          # Uploads are private unless you set YOUTUBE_PRIVACY_STATUS to unlisted/public
+          YOUTUBE_PRIVACY_STATUS: ${{ vars.YOUTUBE_PRIVACY_STATUS || 'private' }}
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
           REQUESTED_TOPIC: ${{ inputs.topic }}
           PYTHONUNBUFFERED: "1"
         run: |
@@ -83,6 +97,13 @@ jobs:
           else
             python main.py
           fi
+
+      - name: Save pipeline state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/docu_work/state
+          key: yt-auto20-state-${{ github.run_id }}
 
       - name: Clean temporary render artifacts while keeping caches
         if: always()
