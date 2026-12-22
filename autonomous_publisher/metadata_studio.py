@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import os
 import re
 from pathlib import Path
@@ -85,11 +87,11 @@ class MetadataAndThumbnailStudio:
 
         if is_short:
             fallback_title = f"{primary_kw.title()} Explained in 45s #{slot_index}"[:95]
-            fallback_tags = (kw_list[:8] + ["shorts", "documentary", "explained", "science", "facts"])[:15]
+            fallback_tags = (kw_list[:8] + ["shorts", "history", "documentary", "true story", "facts"])[:15]
             fallback_desc = (
                 f"{fallback_title}\n\n"
                 f"Watch the visual breakdown of {topic}—built to show the exact cause and effect in seconds.\n\n"
-                f"#Shorts #{''.join(kw_list[:2]).title()} #Documentary #Science #Explained"
+                f"#Shorts #{''.join(kw_list[:2]).title()} #History #Documentary #TrueStory"
             )
         else:
             fallback_title = base_title if len(base_title) <= 92 else f"{base_title[:88]}..."
@@ -109,17 +111,17 @@ class MetadataAndThumbnailStudio:
                 kw_list[:10]
                 + [
                     "documentary",
-                    "visual essay",
-                    "how it works",
-                    "science documentary",
+                    "history",
+                    "untold stories",
+                    "true story",
                     "deep dive",
                 ]
             )[:18]
 
             fallback_desc = (
                 f"{fallback_title}\n\n"
-                f"An in-depth visual documentary exploring {topic}. Every scene pairs clear narration "
-                f"with real-world footage, diagrams, and quantitative scale so you can see how the system works.\n\n"
+                f"An in-depth documentary exploring {topic}. Every claim is backed by cited sources, and every scene "
+                f"pairs clear narration with licensed archival footage and photographs.\n\n"
                 "Chapters:\n"
                 + "\n".join(chapters)
                 + "\n\n"
@@ -168,7 +170,26 @@ class MetadataAndThumbnailStudio:
             except Exception:
                 pass
 
+        title_options: List[str] = []
+        if not is_short and self.llm_client is not None and hasattr(self.llm_client, "generate_text"):
+            try:
+                raw = self.llm_client.generate_text(
+                    system_prompt="You write honest, curiosity-driven YouTube titles for history documentaries. Output JSON only.",
+                    user_prompt=(
+                        f"Topic: {topic}\nHook: {plan.get('hook') or ''}\n"
+                        "Give 4 alternative YouTube titles (max 70 characters each). Each must promise only what the video "
+                        "delivers: no false claims, no ALL CAPS, no clickbait lies. Mix a question, a surprising fact, and a "
+                        'story framing. Return JSON: {"titles":["..."]}'
+                    ),
+                )
+                match = re.search(r"\{[\s\S]*\}", str(raw or ""))
+                data = json.loads(match.group(0)) if match else {}
+                title_options = [" ".join(str(t).split())[:95] for t in (data.get("titles") or []) if str(t).strip()][:4]
+            except Exception:
+                title_options = []
+
         return {
+            "title_options": title_options,
             "title": str(yt_meta.get("title") or fallback_title),
             "description": str(yt_meta.get("description") or fallback_desc),
             "tags": list(yt_meta.get("tags") or fallback_tags),

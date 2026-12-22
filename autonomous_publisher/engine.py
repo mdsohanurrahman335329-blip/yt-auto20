@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 import hashlib
@@ -114,9 +115,16 @@ class AutonomousSuite:
         topic = str(topic_bundle.get("topic") or "Documentary Breakdown")
         if self.llm is None or not hasattr(self.llm, "generate_documentary_plan"):
             raise RuntimeError("Evidence-backed LLM planner is unavailable; synthetic fallback plan is disabled")
-        packet = ResearchClient(self.config).build_packet(topic)
         packet_key = hashlib.sha256(topic.casefold().encode("utf-8")).hexdigest()[:16]
         packet_path = self.work_dir / "research" / (packet_key + "_packet.json")
+        cache_path = self.state_dir / "plans" / (packet_key + "_plan.json")
+        cached = self._load_cached_plan(cache_path)
+        if cached is not None:
+            logger.info("Reusing saved research and script for '%s' (skipping LLM work)", topic)
+            ResearchClient.save_packet(cached.get("research_packet") or {}, packet_path)
+            cached["research_packet_path"] = str(packet_path)
+            return cached
+        packet = ResearchClient(self.config).build_packet(topic)
         ResearchClient.save_packet(packet, packet_path)
         plan = self.llm.generate_documentary_plan(topic, research_packet=packet)
         if not isinstance(plan, dict) or not plan.get("scenes"):
@@ -124,7 +132,25 @@ class AutonomousSuite:
         plan["topic"] = topic
         plan.setdefault("title", topic_bundle.get("title") or topic)
         plan["research_packet_path"] = str(packet_path)
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            cache_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:  # caching is best-effort
+            logger.warning("Could not save plan checkpoint: %s", exc)
         return plan
+
+    @staticmethod
+    def _load_cached_plan(path: Path, max_age_seconds: int = 3 * 24 * 3600) -> Optional[Dict[str, Any]]:
+        """A validated plan saved by an earlier attempt/run (so a render failure never costs a re-write)."""
+        try:
+            if not path.exists() or time.time() - path.stat().st_mtime > max_age_seconds:
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("scenes") and isinstance(data.get("research_packet"), dict):
+                return data
+        except Exception:
+            return None
+        return None
 
     def _enrich_asset_for_publish(
         self,
@@ -160,7 +186,7 @@ class AutonomousSuite:
         safe_short_count = max(0, int(short_count))
 
         pipeline_cfg = self.config.get("pipeline") if isinstance(self.config.get("pipeline"), dict) else {}
-        max_attempts = max(1, min(5, int(pipeline_cfg.get("max_topic_attempts") or 3)))
+        max_attempts = max(1, min(5, int(pipeline_cfg.get("max_topic_attempts") or 5)))
         time_budget = max(10, int(pipeline_cfg.get("retry_time_budget_minutes") or 75)) * 60
         run_started = time.monotonic()
 
